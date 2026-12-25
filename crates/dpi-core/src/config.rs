@@ -141,7 +141,7 @@ fn d_concurrency_presets() -> Vec<usize> {
     vec![1, 5, 20, 50, 100]
 }
 
-fn d_bypass_tools() -> Vec<Vec<serde_yaml::Value>> {
+fn d_bypass_tools() -> Vec<Vec<serde_json::Value>> {
     // (name, [patterns]) — defaults mirror config.yml BYPASS_TOOLS
     let raw = r#"
 - ["zapret", ["nfqws", "tpws", "zapret", "dvtws", "dbproxy", "winws"]]
@@ -169,7 +169,7 @@ fn d_bypass_tools() -> Vec<Vec<serde_yaml::Value>> {
 - ["WARP", ["warp-svc", "cloudflarewarp"]]
 - ["NordVPN", ["nordvpn"]]
 "#;
-    serde_yaml::from_str(raw).unwrap_or_default()
+    serde_saphyr::from_str(raw).unwrap_or_default()
 }
 
 fn d_dns_known_resolver_names() -> Vec<String> {
@@ -287,11 +287,11 @@ impl DnsAvailServerKind {
     }
 }
 
-fn yaml_str(v: &serde_yaml::Value) -> Option<String> {
+fn yaml_str(v: &serde_json::Value) -> Option<String> {
     match v {
-        serde_yaml::Value::String(s) => Some(s.clone()),
-        serde_yaml::Value::Number(n) => Some(n.to_string()),
-        serde_yaml::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
 }
@@ -300,7 +300,7 @@ fn yaml_str(v: &serde_yaml::Value) -> Option<String> {
 /// a short row, a non-string column, a kind outside the four the probes know, or
 /// a port column that cannot be dialled. The loader runs this same predicate to
 /// warn about the rows it skips, so the two cannot drift apart.
-fn parse_availability_row(row: &[serde_yaml::Value]) -> Option<DnsAvailServer> {
+fn parse_availability_row(row: &[serde_json::Value]) -> Option<DnsAvailServer> {
     let [addr_v, name_v, kind_v, rest @ ..] = row else {
         return None;
     };
@@ -325,13 +325,13 @@ fn parse_availability_row(row: &[serde_yaml::Value]) -> Option<DnsAvailServer> {
 
 /// One `BYPASS_TOOLS` row: `[name, [patterns]]`. `None` for a short row, a
 /// non-string name or a second column that is not a pattern list.
-fn parse_bypass_row(row: &[serde_yaml::Value]) -> Option<(String, Vec<String>)> {
+fn parse_bypass_row(row: &[serde_json::Value]) -> Option<(String, Vec<String>)> {
     let [name_v, patterns_v, ..] = row else {
         return None;
     };
     let name = yaml_str(name_v)?;
     let patterns = match patterns_v {
-        serde_yaml::Value::Sequence(seq) => seq
+        serde_json::Value::Array(seq) => seq
             .iter()
             .filter_map(yaml_str)
             .map(|s| s.to_lowercase())
@@ -422,7 +422,7 @@ pub struct AppConfig {
     pub dns_availability_domains: Vec<String>,
     /// Raw server rows: [addr, name, kind, port?]. Parsed via `availability_servers()`.
     #[serde(default)]
-    pub dns_availability_servers: Vec<Vec<serde_yaml::Value>>,
+    pub dns_availability_servers: Vec<Vec<serde_json::Value>>,
     #[serde(default = "d_dns_egress_concurrency")]
     pub dns_egress_concurrency: usize,
     #[serde(default = "d_dns_asn_concurrency")]
@@ -472,7 +472,7 @@ pub struct AppConfig {
     /// to the key never took effect and nothing said so. Deserialize-only, so
     /// the serialized name stays as it is.
     #[serde(default = "d_bypass_tools", rename(deserialize = "bypass_tools"))]
-    pub bypass_tools_raw: Vec<Vec<serde_yaml::Value>>,
+    pub bypass_tools_raw: Vec<Vec<serde_json::Value>>,
     #[serde(default = "d_dns_known_resolver_names")]
     pub dns_known_resolver_names: Vec<String>,
     /// Resolvers that are themselves the host other brands' answers come back
@@ -628,7 +628,7 @@ fn valid_header_value(value: &str) -> bool {
 
 /// The shape a `DNS_UDP_SERVERS` / `TELEGRAM_DCS` row must have: at least two
 /// string columns.
-fn valid_pair_row(cols: &[serde_yaml::Value]) -> bool {
+fn valid_pair_row(cols: &[serde_json::Value]) -> bool {
     cols.len() >= 2 && cols.iter().all(|c| c.as_str().is_some())
 }
 
@@ -636,10 +636,10 @@ fn valid_pair_row(cols: &[serde_yaml::Value]) -> bool {
 /// skips. Such a row is reported, never dropped in silence: these lists are
 /// edited by hand, and a row shortened by an edit would otherwise never run and
 /// never say so. The rows stay in the mapping — the parsers are what skip them.
-fn has_skipped_rows(v: &serde_yaml::Value, valid: impl Fn(&[serde_yaml::Value]) -> bool) -> bool {
+fn has_skipped_rows(v: &serde_json::Value, valid: impl Fn(&[serde_json::Value]) -> bool) -> bool {
     match v {
-        serde_yaml::Value::Sequence(rows) => rows.iter().any(|r| match r {
-            serde_yaml::Value::Sequence(cols) => !valid(cols),
+        serde_json::Value::Array(rows) => rows.iter().any(|r| match r {
+            serde_json::Value::Array(cols) => !valid(cols),
             _ => true,
         }),
         _ => false,
@@ -649,18 +649,17 @@ fn has_skipped_rows(v: &serde_yaml::Value, valid: impl Fn(&[serde_yaml::Value]) 
 /// Per-key type validation: a mistyped value is dropped so its default
 /// survives, and a warning names the key. Without this, one bad scalar fails
 /// the whole serde mapping and resets everything.
-fn sanitize_mapping(mapping: &mut serde_yaml::Mapping, warnings: &mut Vec<ConfigWarning>) {
-    let is_uint = |v: &serde_yaml::Value| v.as_u64().is_some();
-    let is_num = |v: &serde_yaml::Value| v.as_u64().is_some() || v.as_f64().is_some();
+fn sanitize_mapping(
+    mapping: &mut serde_json::Map<String, serde_json::Value>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let is_uint = |v: &serde_json::Value| v.as_u64().is_some();
+    let is_num = |v: &serde_json::Value| v.as_u64().is_some() || v.as_f64().is_some();
     // Keys are compared case-insensitively, so a lowercase spelling of a
     // canonical UPPER_SNAKE key still matches its validator.
-    let up = |k: &serde_yaml::Value| k.as_str().map(|s| s.to_uppercase());
-    let mut drop_keys: Vec<serde_yaml::Value> = Vec::new();
+    let mut drop_keys: Vec<String> = Vec::new();
     for (k, v) in mapping.iter_mut() {
-        let key = match up(k) {
-            Some(s) => s,
-            None => continue,
-        };
+        let key = k.to_uppercase();
         let ok = match key.as_str() {
             "MAX_CONCURRENT" | "DNS_EGRESS_CONCURRENCY" | "DNS_ASN_CONCURRENCY"
             | "FAT_CHUNKS_COUNT" | "FAT_CHUNK_SIZE" | "FAT_RANDOM_POOL_SIZE"
@@ -683,8 +682,9 @@ fn sanitize_mapping(mapping: &mut serde_yaml::Mapping, warnings: &mut Vec<Config
                     // f64 struct field deserializes instead of failing the file.
                     if v.as_u64().is_some()
                         && let Some(f) = v.as_f64()
+                        && let Some(num) = serde_json::Number::from_f64(f)
                     {
-                        *v = serde_yaml::Value::Number(serde_yaml::Number::from(f));
+                        *v = serde_json::Value::Number(num);
                     }
                     true
                 }
@@ -703,12 +703,11 @@ fn sanitize_mapping(mapping: &mut serde_yaml::Mapping, warnings: &mut Vec<Config
             "DEBUG" => v.as_bool().is_some(),
             // Domain → IP list: drop rows that are not `name: [ip, ...]`.
             "DNS_TRUTH_FALLBACK" => match v {
-                serde_yaml::Value::Mapping(map) => {
-                    let bad: Vec<serde_yaml::Value> = map
+                serde_json::Value::Object(map) => {
+                    let bad: Vec<String> = map
                         .iter()
-                        .filter(|(k, val)| {
-                            k.as_str().is_none()
-                                || !matches!(val, serde_yaml::Value::Sequence(s) if s.iter().all(|e| e.as_str().is_some()))
+                        .filter(|(_, val)| {
+                            !matches!(val, serde_json::Value::Array(s) if s.iter().all(|e| e.as_str().is_some()))
                         })
                         .map(|(k, _)| k.clone())
                         .collect();
@@ -725,7 +724,7 @@ fn sanitize_mapping(mapping: &mut serde_yaml::Mapping, warnings: &mut Vec<Config
             | "DNS_HIJACK_EXEMPT_RESOLVERS"
             | "CYMRU_DOH_SERVERS" | "IP4_LOOKUP_URLS" | "IP6_LOOKUP_URLS" | "IP_LOOKUP_URLS" => {
                 match v {
-                    serde_yaml::Value::Sequence(seq) => {
+                    serde_json::Value::Array(seq) => {
                         seq.retain(|e| e.as_str().is_some());
                         true
                     }
@@ -734,9 +733,9 @@ fn sanitize_mapping(mapping: &mut serde_yaml::Mapping, warnings: &mut Vec<Config
             }
             // Pair lists: keep [str, str, ...] rows with ≥2 columns.
             "DNS_UDP_SERVERS" => match v {
-                serde_yaml::Value::Sequence(rows) => {
+                serde_json::Value::Array(rows) => {
                     let before = rows.len();
-                    rows.retain(|r| matches!(r, serde_yaml::Value::Sequence(cols) if valid_pair_row(cols)));
+                    rows.retain(|r| matches!(r, serde_json::Value::Array(cols) if valid_pair_row(cols)));
                     if rows.len() != before {
                         warnings.push(ConfigWarning::SkippedRows { key: key.clone() });
                     }
@@ -747,9 +746,9 @@ fn sanitize_mapping(mapping: &mut serde_yaml::Mapping, warnings: &mut Vec<Config
             // Same shape, but `telegram_dc_list` reads these rows: a dropped row
             // would silently lose a DC, so the key is named instead.
             "TELEGRAM_DCS" => match v {
-                serde_yaml::Value::Sequence(rows) => {
+                serde_json::Value::Array(rows) => {
                     let before = rows.len();
-                    rows.retain(|r| matches!(r, serde_yaml::Value::Sequence(cols) if valid_pair_row(cols)));
+                    rows.retain(|r| matches!(r, serde_json::Value::Array(cols) if valid_pair_row(cols)));
                     if rows.len() != before {
                         warnings.push(ConfigWarning::SkippedRows { key: key.clone() });
                     }
@@ -792,12 +791,12 @@ impl AppConfig {
     /// this struct carries a default, so an empty mapping parses — a failure
     /// here would be a bug in the struct definition, not in the input.
     fn defaults() -> Self {
-        serde_yaml::from_str("{}").expect("an empty mapping parses into the serde defaults")
+        serde_json::from_str("{}").expect("an empty mapping parses into the serde defaults")
     }
 
     #[must_use = "the returned config carries the sanitized values and every collected warning"]
     pub fn from_yaml_str(content: &str) -> Self {
-        let value: serde_yaml::Value = match serde_yaml::from_str(content) {
+        let value: serde_json::Value = match serde_saphyr::from_str(content) {
             Ok(v) => v,
             Err(e) => {
                 let mut cfg = Self::defaults();
@@ -805,7 +804,7 @@ impl AppConfig {
                 return cfg;
             }
         };
-        let mut mapping = match value.as_mapping() {
+        let mut mapping = match value.as_object() {
             Some(m) => m.clone(),
             None => {
                 let mut cfg = Self::defaults();
@@ -816,11 +815,9 @@ impl AppConfig {
 
         let mut warnings: Vec<ConfigWarning> = Vec::new();
         for key in mapping.keys() {
-            if let Some(k) = key.as_str() {
-                let upper = k.to_uppercase();
-                if !KNOWN_KEYS.contains(&upper.as_str()) {
-                    warnings.push(ConfigWarning::UnknownKey { key: k.to_string() });
-                }
+            let upper = key.to_uppercase();
+            if !KNOWN_KEYS.contains(&upper.as_str()) {
+                warnings.push(ConfigWarning::UnknownKey { key: key.clone() });
             }
         }
         sanitize_mapping(&mut mapping, &mut warnings);
@@ -828,42 +825,32 @@ impl AppConfig {
         // when IP4_LOOKUP_URLS is absent. v6 keeps its own default.
         let has_ip4 = mapping
             .keys()
-            .any(|k| k.as_str().is_some_and(|s| s.eq_ignore_ascii_case("IP4_LOOKUP_URLS")));
+            .any(|k| k.eq_ignore_ascii_case("IP4_LOOKUP_URLS"));
         if !has_ip4 {
             let compat = mapping.iter().find_map(|(k, v)| {
-                if k.as_str().is_some_and(|s| s.eq_ignore_ascii_case("IP_LOOKUP_URLS"))
-                    && v.is_sequence()
-                {
+                if k.eq_ignore_ascii_case("IP_LOOKUP_URLS") && v.is_array() {
                     Some(v.clone())
                 } else {
                     None
                 }
             });
             if let Some(urls) = compat {
-                mapping.insert(
-                    serde_yaml::Value::String("IP4_LOOKUP_URLS".to_string()),
-                    urls,
-                );
+                mapping.insert("IP4_LOOKUP_URLS".to_string(), urls);
             }
         }
 
         // Normalize keys to lowercase struct fields
-        let mut norm = serde_yaml::Mapping::new();
+        let mut norm = serde_json::Map::new();
         for (k, v) in mapping {
-            if let Some(ks) = k.as_str() {
-                norm.insert(
-                    serde_yaml::Value::String(ks.to_lowercase()),
-                    v.clone(),
-                );
-            }
+            norm.insert(k.to_lowercase(), v);
         }
-        let mut cfg: Self = match serde_yaml::from_value(serde_yaml::Value::Mapping(norm)) {
+        let mut cfg: Self = match serde_json::from_value(serde_json::Value::Object(norm)) {
             Ok(cfg) => cfg,
             Err(e) => {
                 // The mapping survived `sanitize_mapping` and serde still refused
                 // it. The two row-list arms above report a bad row and keep it —
                 // a row that is not a sequence, or a scalar for the key itself,
-                // cannot deserialize into `Vec<Vec<serde_yaml::Value>>` — so the
+                // cannot deserialize into `Vec<Vec<serde_json::Value>>` — so the
                 // fallback here replaces every setting in the file with the
                 // shipped ones. Recording the reason is what keeps that from
                 // being silent: without it the operator reads "one row skipped"

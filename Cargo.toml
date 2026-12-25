@@ -74,7 +74,7 @@ bytes = "1.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 parking_lot = "0.12"
-serde_yaml = "0.9"
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage"] }
@@ -84,10 +84,10 @@ comfy-table = { version = "7.1", default-features = false, features = ["custom_s
 unicode-width = "0.2"
 rand = "0.8"
 ml-kem = "0.3"
-x25519-dalek = "2"
+x25519-dalek = { version = "3", features = ["getrandom"] }
 # The `channel_id` follow-up signs a P-256 assertion (see `net::follow_up`),
 # which is where this crate is used.
-p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 thiserror = "1.0"
 base64 = "0.22"
 sha2 = "0.10"

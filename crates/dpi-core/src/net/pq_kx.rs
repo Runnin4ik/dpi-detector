@@ -47,7 +47,7 @@ pub struct X25519MlKem768;
 
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let x_secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+        let x_secret = EphemeralSecret::random();
         let x_public = PublicKey::from(&x_secret);
 
         let mut seed = [0u8; MLKEM768_SEED_LEN];
@@ -177,7 +177,7 @@ mod tests {
         let client_share = active.pub_key().to_vec();
 
         // Peer side: encapsulate to our ML-KEM key and use its own X25519 key.
-        let peer_x = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+        let peer_x = EphemeralSecret::random();
         let peer_x_public = PublicKey::from(&peer_x);
 
         let (ek_bytes, _) = client_share.split_at(MLKEM768_ENCAP_LEN);

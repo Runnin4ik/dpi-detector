@@ -128,17 +128,13 @@ fn channel_id_message(transcript_hash: &[u8]) -> Vec<u8> {
 /// ECDSA signature, each padded to 32 bytes, in BoringSSL's order.
 fn channel_id_assertion(transcript_hash: &[u8]) -> Vec<u8> {
     use p256::ecdsa::signature::hazmat::PrehashSigner;
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
 
-    let key = p256::ecdsa::SigningKey::from_slice(&CHANNEL_ID_KEY)
+    let key = p256::ecdsa::SigningKey::from_bytes(&CHANNEL_ID_KEY.into())
         .expect("a fixed, valid P-256 scalar");
     let signature: p256::ecdsa::Signature = key
         .sign_prehash(&channel_id_digest(transcript_hash))
         .expect("a P-256 key signs a 32-byte digest");
-    let point = key
-        .verifying_key()
-        .as_affine()
-        .to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
 
     let mut assertion = Vec::with_capacity(128);
     assertion.extend_from_slice(point.x().expect("an uncompressed point has x"));
@@ -219,7 +215,6 @@ mod tests {
     #[test]
     fn channel_id_message_carries_a_verifiable_assertion() {
         use p256::ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier};
-        use p256::elliptic_curve::sec1::FromEncodedPoint;
 
         let follow_up = ProbeFollowUp::for_shape(&[EXT_FAKE_CHANNEL_ID]).unwrap();
         let transcript_hash = [0x11u8; 32];
@@ -235,11 +230,7 @@ mod tests {
         let mut sec1 = Vec::with_capacity(65);
         sec1.push(0x04);
         sec1.extend_from_slice(&assertion[..64]);
-        let point = p256::EncodedPoint::from_bytes(&sec1).unwrap();
-        let key = VerifyingKey::from_affine(
-            p256::AffinePoint::from_encoded_point(&point).unwrap(),
-        )
-        .unwrap();
+        let key = VerifyingKey::from_sec1_bytes(&sec1).unwrap();
         let signature = Signature::from_slice(&assertion[64..]).unwrap();
         key.verify_prehash(&channel_id_digest(&transcript_hash), &signature)
             .expect("the assertion verifies against the key it carries");

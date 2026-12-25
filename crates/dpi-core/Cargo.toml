@@ -35,7 +35,7 @@ bytes = { workspace = true }
 serde = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
+serde-saphyr = { workspace = true }
 rand = { workspace = true }
 ml-kem = { workspace = true }
 x25519-dalek = { workspace = true }
