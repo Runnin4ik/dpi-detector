@@ -30,10 +30,10 @@ version = "5.0.0-alpha.21"
 edition = "2024"
 # The floor for `resolver = "3"`'s MSRV-aware pick, and a statement of what the
 # sources may use. It is a floor, not the pin: `rust-toolchain.toml` pins the
-# exact compiler the project builds with (1.99.0), which is strictly stronger.
+# exact compiler the project builds with (1.101.0), which is strictly stronger.
 # Members opt in with `rust-version.workspace = true`; the field is inert in
 # `[workspace.package]` alone.
-rust-version = "1.99"
+rust-version = "1.101"
 authors = ["runnin"]
 license = "MIT"
 
@@ -144,6 +144,10 @@ unsafe_code = "deny"
 # for no behaviour change, so it stays off until those files are touched anyway.
 all = "deny"
 
+# Cargo 1.100 built-in lints: catches stale dependencies left behind by refactors.
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+
 # Desktop and every non-router release row: speed first, and the fastest to build
 # — measured, the O3 + thin-LTO build recompiles all ~250 dependencies and still
 # finishes before the -Oz + fat-LTO one, because fat LTO is a single whole-program
@@ -154,6 +158,9 @@ lto = "thin"
 codegen-units = 16
 panic = "abort"
 strip = true
+# Stabilized in Cargo 1.101: strips absolute local host paths from panic
+# messages and build artifacts for privacy and reproducible releases.
+trim-paths = "object"
 
 # The 32-bit router rows (`armv7`, `mipsel`, `mips`; `release.yml` names it per
 # row): CPU first, then RSS, then size. Fat LTO and one codegen unit keep the code

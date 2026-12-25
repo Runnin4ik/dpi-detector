@@ -52,3 +52,6 @@ unsafe_code = "deny"
 
 [lints.clippy]
 all = "deny"
+
+[lints.cargo]
+unused_dependencies = "warn"
