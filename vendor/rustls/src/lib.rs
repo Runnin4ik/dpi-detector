@@ -299,10 +299,8 @@
 //!
 //!   See [manual::_06_fips] for more details.
 //!
-//! - `prefer-post-quantum` (enabled by default): for the [`aws-lc-rs`]-backed provider,
-//!   prioritizes post-quantum secure key exchange by default (using X25519MLKEM768).
-//!   This feature merely alters the order of `rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS`.
-//!   See [the manual][x25519mlkem768-manual] for more details.
+//! - `prefer-post-quantum`: this feature is now obsolete and has no effect. It used to control
+//!   the priority of key exchange groups when using the `aws-lc-rs` crypto provider.
 //!
 //! - `custom-provider`: disables implicit use of built-in providers (`aws-lc-rs` or `ring`). This forces
 //!   applications to manually install one, for instance, when using a custom `CryptoProvider`.
@@ -596,8 +594,9 @@ pub mod client {
 
     pub use builder::WantsClientCert;
     pub use client_conn::{
-        ClientConfig, ClientConnectionData, ClientSessionStore, EarlyDataError, ResolvesClientCert,
-        Resumption, TicketRequest, Tls12Resumption, UnbufferedClientConnection,
+        ClientConfig, ClientConnectionData, ClientSessionStore, EarlyDataError, KeyShareSelection,
+        KeyShareSelector, PostQuantumAndClassical, ResolvesClientCert, Resumption, TicketRequest,
+        Tls12Resumption, UnbufferedClientConnection,
     };
     #[cfg(feature = "std")]
     pub use client_conn::{ClientConnection, WriteEarlyData};

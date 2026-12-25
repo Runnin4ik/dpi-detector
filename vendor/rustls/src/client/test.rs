@@ -6,7 +6,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use pki_types::{CertificateDer, ServerName};
 
-use crate::client::{ClientConfig, ClientConnection, Resumption, Tls12Resumption};
+use crate::client::{
+    ClientConfig, ClientConnection, KeyShareSelection, Resumption, Tls12Resumption,
+};
 use crate::crypto::CryptoProvider;
 use crate::enums::{CipherSuite, ProtocolVersion, SignatureScheme};
 use crate::msgs::base::PayloadU16;
@@ -30,6 +32,7 @@ mod tests {
     use crate::crypto::tls13::OkmBlock;
     use crate::enums::CertificateType;
     use crate::msgs::base::PayloadU8;
+    use crate::msgs::ccs::ChangeCipherSpecPayload;
     use crate::msgs::enums::ECCurveType;
     use crate::msgs::handshake::{
         CertificateChain, EcParameters, HelloRetryRequestExtensions, KeyShareEntry,
@@ -446,6 +449,63 @@ mod tests {
         conn.process_new_packets().map(|_| ())
     }
 
+    #[test]
+    fn test_client_rejects_protected_change_cipher_spec() {
+        let fake_server_crypto = Arc::new(FakeServerCrypto::new());
+        let mut config = ClientConfig::builder_with_provider(x25519_provider().into())
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots())
+            .with_no_client_auth();
+        config.key_log = fake_server_crypto.clone();
+        let mut conn =
+            ClientConnection::new(config.into(), ServerName::try_from("localhost").unwrap())
+                .unwrap();
+        let mut sent = Vec::new();
+        conn.write_tls(&mut sent).unwrap();
+
+        let sh = Message {
+            version: ProtocolVersion::TLSv1_3,
+            payload: MessagePayload::handshake(HandshakeMessagePayload(
+                HandshakePayload::ServerHello(ServerHelloPayload {
+                    random: Random([0; 32]),
+                    compression_method: Compression::Null,
+                    cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    legacy_version: ProtocolVersion::TLSv1_3,
+                    session_id: SessionId::empty(),
+                    extensions: Box::new(ServerExtensions {
+                        key_share: Some(KeyShareEntry {
+                            group: NamedGroup::X25519,
+                            payload: PayloadU16::new(vec![0xaa; 32]),
+                        }),
+                        ..ServerExtensions::default()
+                    }),
+                }),
+            )),
+        };
+        conn.read_tls(&mut sh.into_wire_bytes().as_slice())
+            .unwrap();
+        conn.process_new_packets().unwrap();
+
+        // A change_cipher_spec protected under the handshake keys is not a
+        // compatibility-mode CCS, and must not be dropped like one.
+        let ccs = Message {
+            version: ProtocolVersion::TLSv1_3,
+            payload: MessagePayload::ChangeCipherSpec(ChangeCipherSpecPayload),
+        };
+
+        let mut encrypter = fake_server_crypto.server_handshake_encrypter();
+        let enc_ccs = encrypter
+            .encrypt(PlainMessage::from(ccs).borrow_outbound(), 0)
+            .unwrap();
+        conn.read_tls(&mut enc_ccs.encode().as_slice())
+            .unwrap();
+        assert_eq!(
+            conn.process_new_packets().unwrap_err(),
+            PeerMisbehaved::IllegalMiddleboxChangeCipherSpec.into()
+        );
+    }
+
     fn client_config_for_rpk(key_log: Arc<dyn KeyLog>) -> ClientConfig {
         let mut config = ClientConfig::builder_with_provider(x25519_provider().into())
             .with_protocol_versions(&[&version::TLS13])
@@ -627,14 +687,9 @@ mod tests {
     }
 }
 
-// invalid with fips, as we can't offer X25519 separately
-#[cfg(all(
-    feature = "aws-lc-rs",
-    feature = "prefer-post-quantum",
-    not(feature = "fips")
-))]
+#[cfg(feature = "aws-lc-rs")]
 #[test]
-fn hybrid_kx_component_share_offered_if_supported_separately() {
+fn hybrid_kx_component_share_not_offered_by_default() {
     let ch = client_hello_sent_for_config(
         ClientConfig::builder_with_provider(crate::crypto::aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
@@ -651,7 +706,7 @@ fn hybrid_kx_component_share_offered_if_supported_separately() {
         .unwrap();
     assert_eq!(key_shares.len(), 2);
     assert_eq!(key_shares[0].group, NamedGroup::X25519MLKEM768);
-    assert_eq!(key_shares[1].group, NamedGroup::X25519);
+    assert_eq!(key_shares[1].group, NamedGroup::secp384r1);
 }
 
 #[cfg(feature = "aws-lc-rs")]
@@ -678,6 +733,130 @@ fn hybrid_kx_component_share_not_offered_unless_supported_separately() {
         .unwrap();
     assert_eq!(key_shares.len(), 1);
     assert_eq!(key_shares[0].group, NamedGroup::X25519MLKEM768);
+}
+
+#[test]
+fn test_key_share_selection() {
+    let last = KeyShareSelection::CAPACITY - 1;
+    let mut selection = KeyShareSelection::new()
+        .with(0)
+        .with(last)
+        .with(KeyShareSelection::CAPACITY);
+    selection.insert(usize::MAX);
+    assert_eq!(selection.len(), 2);
+    assert!(selection.contains(0));
+    assert!(selection.contains(last));
+    assert!(!selection.contains(1));
+    assert!(!selection.contains(KeyShareSelection::CAPACITY));
+    assert!(
+        KeyShareSelection::default()
+            .iter()
+            .next()
+            .is_none()
+    );
+}
+
+#[cfg(all(feature = "aws-lc-rs", not(feature = "fips")))]
+mod key_shares {
+    use super::*;
+    use crate::client::{KeyShareSelection, KeyShareSelector};
+    use crate::crypto::SupportedKxGroup;
+    use crate::crypto::aws_lc_rs::{self, kx_group};
+
+    #[test]
+    fn selected_key_shares_are_sent_in_supported_groups_order() {
+        const HYBRID: NamedGroup = NamedGroup::X25519MLKEM768;
+        const COMPONENT: NamedGroup = NamedGroup::X25519;
+        const OTHER: NamedGroup = NamedGroup::secp256r1;
+
+        for (selector, expected) in [
+            (&const { fixed(&[]) }, &[][..]),
+            (&const { fixed(&[2]) }, &[OTHER]),
+            (&const { fixed(&[0]) }, &[HYBRID]),
+            (&const { fixed(&[2, 0]) }, &[HYBRID, OTHER]),
+            (&const { fixed(&[1, 2]) }, &[COMPONENT, OTHER]),
+            (&const { fixed(&[0, 1]) }, &[HYBRID, COMPONENT]),
+            (&const { fixed(&[3, 2]) }, &[OTHER]),
+            (
+                &const { fixed(&[KeyShareSelection::CAPACITY, 2]) },
+                &[OTHER],
+            ),
+        ] {
+            assert_eq!(
+                key_shares_sent(
+                    &[
+                        kx_group::X25519MLKEM768,
+                        kx_group::X25519,
+                        kx_group::SECP256R1
+                    ],
+                    selector
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_component_share_not_repeated_when_selected_first() {
+        assert_eq!(
+            key_shares_sent(
+                &[kx_group::X25519, kx_group::X25519MLKEM768],
+                &const { fixed(&[0, 1]) }
+            ),
+            &[NamedGroup::X25519, NamedGroup::X25519MLKEM768]
+        );
+    }
+
+    fn key_shares_sent(
+        groups: &[&'static dyn SupportedKxGroup],
+        selector: &'static dyn KeyShareSelector,
+    ) -> Vec<NamedGroup> {
+        let mut config = ClientConfig::builder_with_provider(
+            CryptoProvider {
+                kx_groups: groups.to_vec(),
+                ..aws_lc_rs::default_provider()
+            }
+            .into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots())
+        .with_no_client_auth();
+        config.kx_selector = selector;
+
+        client_hello_sent_for_config(config)
+            .unwrap()
+            .extensions
+            .key_shares
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|share| share.group)
+            .collect()
+    }
+
+    const fn fixed(selected: &[usize]) -> FixedKeyShares {
+        let mut selection = KeyShareSelection::new();
+        let mut i = 0;
+        while i < selected.len() {
+            selection = selection.with(selected[i]);
+            i += 1;
+        }
+        FixedKeyShares(selection)
+    }
+
+    #[derive(Debug)]
+    struct FixedKeyShares(KeyShareSelection);
+
+    impl KeyShareSelector for FixedKeyShares {
+        fn select_key_shares(
+            &self,
+            _hint: Option<usize>,
+            _supported: &[&'static dyn SupportedKxGroup],
+        ) -> KeyShareSelection {
+            self.0
+        }
+    }
 }
 
 fn client_hello_sent_for_config(config: ClientConfig) -> Result<ClientHelloPayload, Error> {

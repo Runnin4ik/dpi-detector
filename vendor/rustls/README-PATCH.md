@@ -1,6 +1,6 @@
-# vendor/rustls — patched rustls 0.23.45
+# vendor/rustls — patched rustls 0.23.49
 
-This directory is the **upstream `rustls` 0.23.45 source** (copied verbatim from
+This directory is the **upstream `rustls` 0.23.49 source** (copied verbatim from
 crates.io) plus one small patch: a ClientHello profile hook, and a second hook
 that lets a profile answer a server which acknowledged one of the application
 extensions its hello carries. It is wired in the root `Cargo.toml` as
@@ -46,7 +46,7 @@ their patched rustls rejected valid server configurations.
 
 ## What the patch adds
 
-`PATCH.diff` is the exact diff against pristine 0.23.45 — 1626 lines across 11
+`PATCH.diff` is the exact diff against pristine 0.23.49 — 1475 lines across 11
 files, two of them new (`src/client/hello_profile.rs` and
 `src/client/follow_up.rs`). It applies to a pristine copy with `patch -p1`
 (`patch -p1 --binary` was run against the crates.io source before this file was
@@ -63,8 +63,8 @@ survive real servers; they are described under "findings" below.
 | `src/client/client_conn.rs` | `ClientConfig::hello_profile: Option<Arc<ClientHelloProfile>>`, `ClientConfig::client_follow_up: Option<Arc<dyn ClientFollowUp>>`, `ClientConnectionData::server_extensions` (the extension ids the server sent in its EncryptedExtensions) and `ClientConnection::server_encrypted_extensions()`, which reads that set back |
 | `src/client/builder.rs` | initializes both hooks to `None`; `with_ech_mode` sets the ECH mode on a builder that has already chosen its versions — upstream's `with_ech` forces TLS 1.3 alone, and a profile that keeps its 1.2 fallback (Chrome 120) still carries the extension |
 | `src/crypto/hpke.rs` | re-exports `HpkeKem`, `HpkeKdf`, `HpkeAead` and `HpkeSymmetricCipherSuite` — an `Hpke` implementation outside the crate cannot name the suite it implements otherwise — and gives `HpkePrivateKey` the `from_bytes` constructor its private field implies |
-| `src/client/hs.rs` | applies the profile while building the ClientHello, with a per-connection GREASE seed and a 128-bit shuffle seed from the provider's CSPRNG; adds the GREASE key share and the GREASE `supported_versions` entry for a greasing profile; carries a *list* of key exchanges (`offered_key_shares`) instead of one, so a profile can send the shares a browser's `--tls-key-shares-limit` produces, and handles the HelloRetryRequest against that list; records the *encoded* extension set as `sent_extensions`; passes the profile's ECH payload pin to `grease_ext`; gates `compress_certificate` on the hello offering TLS 1.3; and leaves `legacy_session_id` empty for a profile with `quic` set, since the QUIC rule for that field (RFC 9001 §8.4) is decided from the *connection*'s protocol, which a TCP client cannot reach |
-| `src/client/tls13.rs` | `initial_key_shares` builds one exchange per group `key_share_groups` names; `KeyExchangeChoice::new` looks the server's group up among every share the client sent (whole or hybrid component); `ExpectEncryptedExtensions` records the server's extension set, and `ExpectFinished` calls `client_follow_up` and appends what it returns to the client's second flight ahead of the Finished, hashed into the transcript |
+| `src/client/hs.rs` | applies the profile while building the ClientHello, with a per-connection GREASE seed and a 128-bit shuffle seed from the provider's CSPRNG; adds the GREASE key share and the GREASE `supported_versions` entry for a greasing profile; records the *encoded* extension set as `sent_extensions`; passes the profile's ECH payload pin to `grease_ext`; gates `compress_certificate` on the hello offering TLS 1.3; and leaves `legacy_session_id` empty for a profile with `quic` set, since the QUIC rule for that field (RFC 9001 §8.4) is decided from the *connection*'s protocol, which a TCP client cannot reach |
+| `src/client/tls13.rs` | `KeyShares::initial` builds one exchange per group `key_share_groups` names (and preserves the profile's wire order in `KeyShares::entries`, overriding `KeyShares`'s default sort by `provider.kx_groups`); `ExpectEncryptedExtensions` records the server's extension set, and `ExpectFinished` calls `client_follow_up` and appends what it returns to the client's second flight ahead of the Finished, hashed into the transcript |
 | `src/client/ech.rs` | `EchGreaseConfig::grease_ext` sizes the GREASE payload the way BoringSSL does — one of 128, 160, 192 or 224 bytes, a rounded estimate of the inner hello, plus the AEAD tag (`setup_ech_grease()` in its `ssl/encrypted_client_hello.cc`) — instead of encoding the inner hello this client would really send, which is 441 bytes and a length no browser produces. The outer hello is no longer needed to size the body, so that argument is gone. A profile's `ech_payload_len` pins the size instead of drawing it — the payload is that many bytes, the four a browser can produce being 144, 176, 208 and 240 — which is what comparing one hello against one capture byte for byte needs |
 | `src/msgs/handshake.rs` | `SupportedProtocolVersions` gains `grease: Option<u16>` (written ahead of the real versions) and `legacy: Vec<u16>` (the fallbacks a browser advertises behind 1.2, written after them); `ClientExtensions` gains `profile_order`, `raw_extensions`, `suppress_extensions`, `padding_to`; the encoder honours them, computes RFC 7685 padding to the profile's target size, and keeps ECH/PSK last unless the profile names them in its own order — a browser's ECH sits ahead of its key share, and a pinned order has to be the order that reaches the wire; a certificate entry carrying SCTs (type 18) is accepted and ignored; `ServerExtensions::extension_types()` lists every extension id the server sent, typed fields and unknown ones together |
 | `src/lib.rs` | exports the two modules, `ClientHelloProfile` and `ClientFollowUp` |
@@ -89,6 +89,19 @@ patch -p1 -d vendor/rustls < PATCH.diff      # expect hunks only in the files ab
 2. Conflicts are expected in exactly one region: the ClientHello assembly in
    `client/hs.rs` and the extension encoder in `msgs/handshake.rs`. The hook
    points are named in the table above; nothing else in the crate is touched.
+
+   The 0.23.45 → 0.23.49 rebase (2026-12-25) picked up four security fixes from
+   0.23.46 (`GHSA-h2v8-394m-p7vv`, `GHSA-c8m5-c952-6cm4`, `GHSA-w44r-93j7-qv28`,
+   `GHSA-vp88-798v-h67f`) and 0.23.47's early-data alignment fix. Because
+   0.23.49 introduced native multi-key-share support (`tls13::KeyShares`), the
+   custom `offered_key_shares` plumbing in `hs.rs` and `KeyExchangeChoice`
+   search in `tls13.rs` were dropped, shrinking `PATCH.diff` from 1626 to 1475
+   lines while keeping `KeyShares::initial` / `preserve_order` for
+   `ClientHelloProfile::key_share_groups`. Note two 0.23.48 upstream defaults
+   handled in `crates/dpi-core/src/net/tls.rs`: `ring::default_provider()` is
+   now deprecated, and its default `kx_groups` moved P-384 ahead of X25519 — so
+   `crypto_provider()` explicitly pins `[X25519, SECP256R1, SECP384R1]` to keep
+   the base-form `ClientHello` byte-for-byte unchanged.
 
    The 0.23.43 → 0.23.45 rebase (2026-09-25) is what that looked like in
    practice: it was forced by

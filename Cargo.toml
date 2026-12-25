@@ -47,7 +47,7 @@ zlib-rs = "0.6"
 # RFC 8878, same reason: Firefox advertises `zlib, brotli, zstd`, and a server may
 # answer with a zstd frame this decoder has to read. `zstd`/`zstd-safe` wrap the C
 # library; `ruzstd` is the Rust decoder (MIT) and the only one needed.
-ruzstd = "0.8"
+ruzstd = "0.9"
 # RFC 9180, for the ECH greeting: `net::hpke` is the `Hpke` implementation the
 # provider lacks (`ring` is C and brings no Rust AEAD or KDF), so these names are
 # what keeps the suites' primitives in the graph.

@@ -25,8 +25,10 @@
 
 use std::io::{Cursor, Read};
 
+use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
 use rustls::compress::{CertDecompressor, DecompressionFailed};
 use rustls::CertificateCompressionAlgorithm;
+use zlib_rs::{Inflate, InflateFlush, Status};
 
 /// Decompressors for every algorithm a browser profile can advertise.
 pub(crate) fn decompressors() -> Vec<&'static dyn CertDecompressor> {
@@ -103,16 +105,20 @@ impl CertDecompressor for Zstd {
             return Err(DecompressionFailed);
         }
 
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(Cursor::new(input))
-            .map_err(|_| DecompressionFailed)?;
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+            Cursor::new(input),
+            MAX_ZSTD_WINDOW,
+        )
+        .map_err(|_| DecompressionFailed)?;
         // rustls sizes the buffer from the length the server declared, and both
         // directions of a mismatch are failures: a stream that does not fill it
-        // exactly, and one with bytes left over after it does.
+        // exactly, one with bytes left over after it does, or trailing garbage
+        // after the zstd frame.
         decoder
             .read_exact(output)
             .map_err(|_| DecompressionFailed)?;
         match decoder.read(&mut [0u8; 1]) {
-            Ok(0) => Ok(()),
+            Ok(0) if decoder.get_ref().position() as usize == input.len() => Ok(()),
             _ => Err(DecompressionFailed),
         }
     }
@@ -227,14 +233,31 @@ impl CertDecompressor for Brotli {
             return Err(DecompressionFailed);
         }
 
-        let mut input = Cursor::new(input);
-        let mut output = Cursor::new(output);
-        brotli_decompressor::BrotliDecompress(&mut input, &mut output)
-            .map_err(|_| DecompressionFailed)?;
-        if output.position() as usize != output.into_inner().len() {
-            return Err(DecompressionFailed);
+        // `new_strict` disables Large-Window-Brotli inside the decoder itself
+        // (matching rustls's own fix for GHSA-h2v8-394m-p7vv), and driving
+        // `BrotliDecompressStream` directly lets us reject trailing input bytes
+        // (`available_in == 0`) without allocating `BrotliDecompress`'s 8 KiB
+        // intermediate buffers.
+        let mut state = BrotliState::new_strict(
+            StandardAlloc::default(),
+            StandardAlloc::default(),
+            StandardAlloc::default(),
+        );
+        let (mut available_in, mut input_offset) = (input.len(), 0);
+        let (mut available_out, mut output_offset, mut total_out) = (output.len(), 0, 0);
+        match BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            input,
+            &mut available_out,
+            &mut output_offset,
+            output,
+            &mut total_out,
+            &mut state,
+        ) {
+            BrotliResult::ResultSuccess if available_out == 0 && available_in == 0 => Ok(()),
+            _ => Err(DecompressionFailed),
         }
-        Ok(())
     }
 
     fn algorithm(&self) -> CertificateCompressionAlgorithm {
@@ -242,11 +265,22 @@ impl CertDecompressor for Brotli {
     }
 }
 
+/// Largest LZ77 window for zlib, matching `InflateConfig::default()`.
+const ZLIB_WINDOW_BITS: u8 = 15;
+
 impl CertDecompressor for Zlib {
     fn decompress(&self, input: &[u8], output: &mut [u8]) -> Result<(), DecompressionFailed> {
-        let declared = output.len();
-        match zlib_rs::decompress_slice(output, input, zlib_rs::InflateConfig::default()) {
-            (filled, zlib_rs::ReturnCode::Ok) if filled.len() == declared => Ok(()),
+        // `Inflate` rather than `decompress_slice`, because `decompress_slice`
+        // does not report how many input bytes the stream consumed — trailing
+        // bytes after the zlib footer must be rejected.
+        let mut state = Inflate::new(true, ZLIB_WINDOW_BITS);
+        match state.decompress(input, output, InflateFlush::Finish) {
+            Ok(Status::StreamEnd)
+                if state.total_in() == input.len() as u64
+                    && state.total_out() == output.len() as u64 =>
+            {
+                Ok(())
+            }
             _ => Err(DecompressionFailed),
         }
     }
@@ -375,6 +409,25 @@ mod tests {
             assert!(
                 decompressor.decompress(compressed, &mut long).is_err(),
                 "{algorithm} accepted a wrong declared length"
+            );
+        }
+    }
+
+    /// Trailing bytes appended after a valid compressed certificate must be
+    /// rejected rather than silently ignored (matches rustls#3318).
+    #[test]
+    fn trailing_input_bytes_are_refused() {
+        let plain = payload();
+        for (algorithm, mut compressed, decompressor) in [
+            ("brotli", brotli_compress(&plain), BROTLI),
+            ("zlib", zlib_compress(&plain), ZLIB),
+            ("zstd", ZSTD_FRAME.to_vec(), ZSTD),
+        ] {
+            compressed.push(0x00);
+            let mut out = vec![0u8; plain.len()];
+            assert!(
+                decompressor.decompress(&compressed, &mut out).is_err(),
+                "{algorithm} accepted trailing input bytes"
             );
         }
     }

@@ -55,7 +55,7 @@ allow = [
 # Agreement, which governs data rather than code. A version bump re-opens the
 # question here instead of inheriting the answer.
 exceptions = [
-    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots@1.0.9" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots@1.0.12" },
 ]
 
 [sources]

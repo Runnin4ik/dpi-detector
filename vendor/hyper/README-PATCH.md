@@ -1,6 +1,6 @@
-# vendor/hyper — patched hyper 1.11.1
+# vendor/hyper — patched hyper 1.13.1
 
-This directory is the **upstream `hyper` 1.11.1 source** (copied verbatim from
+This directory is the **upstream `hyper` 1.13.1 source** (copied verbatim from
 crates.io) plus one patch: `ext::HeaderCaseMap` became public. It is wired in the
 root `Cargo.toml` as
 
@@ -28,7 +28,7 @@ That is what the probes need: a request that claims to be Chrome 146 sends
 
 ## What the patch adds
 
-`PATCH.diff` is the exact diff against pristine 1.11.1 — **164 lines in two
+`PATCH.diff` is the exact diff against pristine 1.13.1 — **164 lines in two
 files**: the public surface and its documentation in `src/ext/mod.rs`, and the
 encoder test in `src/proto/h1/role.rs`.
 It applies to a pristine copy with `patch -p1` (`patch -p1 --dry-run` was run
@@ -64,16 +64,17 @@ for the baseline preface.
 
 ## Upstream
 
-The patch is submitted as
+The patch was submitted as
 [hyperium/hyper#4203](https://github.com/hyperium/hyper/pull/4203) — the minimal
 exposure [`#2695`](https://github.com/hyperium/hyper/issues/2695) asked for
 ("just figuring out the minimal methods needed to expose the existing
-`hyper::ext::HeaderCaseMap`"). [`#3971`](https://github.com/hyperium/hyper/pull/3971)
-explores the same design space from the other side (a `String` spelling for
-validation, still `pub(crate)`) and is parked behind the proposal process that
-[`#4131`](https://github.com/hyperium/hyper/pull/4131) (HIP-0001, merged) set up.
-When a hyper release carries the exposure, this directory and its `[patch]` entry
-both go.
+`hyper::ext::HeaderCaseMap`") — and closed without merge on 2026-09-30 because
+the feature requires a formal HIP under
+[`#4131`](https://github.com/hyperium/hyper/pull/4131) (HIP-0001).
+[`#3971`](https://github.com/hyperium/hyper/pull/3971) explores the same design
+space from the other side (a `String` spelling for validation, still
+`pub(crate)`) and remains open. When a hyper release carries the exposure, this
+directory and its `[patch]` entry both go.
 
 ## Notes for maintainers
 

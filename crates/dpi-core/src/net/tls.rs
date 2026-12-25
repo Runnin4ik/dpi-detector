@@ -24,7 +24,22 @@ use crate::net::hpke;
 /// change is measured on the wire (docs/PROFILES_AND_PROVIDER.md).
 pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: LazyLock<Arc<rustls::crypto::CryptoProvider>> = LazyLock::new(|| {
-        let provider = rustls::crypto::ring::default_provider();
+        // rustls 0.23.48 deprecated `ring::default_provider()` (no PQ) and
+        // reprioritized P-384 ahead of X25519. `ring` remains this build's
+        // provider for router CPU/RSS (docs/PROFILES_AND_PROVIDER.md), and the
+        // classical group order stays pinned to `[X25519, SECP256R1, SECP384R1]`
+        // so the base-form ClientHello (`TLS_FINGERPRINT=rustls`) stays
+        // byte-for-byte comparable across releases.
+        #[allow(
+            deprecated,
+            reason = "ring stays the provider on router targets until aws-lc-rs is re-measured with a classical-hello wrapper (docs/PROFILES_AND_PROVIDER.md)"
+        )]
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![
+            rustls::crypto::ring::kx_group::X25519,
+            rustls::crypto::ring::kx_group::SECP256R1,
+            rustls::crypto::ring::kx_group::SECP384R1,
+        ];
         // Installed as the process default too: a config built without this
         // provider passed explicitly would otherwise negotiate through a
         // different one.
@@ -528,7 +543,7 @@ pub fn verify_peer_chain(
     name: &ServerName<'_>,
 ) -> Result<(), RustlsError> {
     static VERIFIER: LazyLock<Arc<rustls::client::WebPkiServerVerifier>> = LazyLock::new(|| {
-        rustls::client::WebPkiServerVerifier::builder(roots())
+        rustls::client::WebPkiServerVerifier::builder_with_provider(roots(), crypto_provider())
             .build()
             .expect("the bundled Mozilla roots build a verifier")
     });

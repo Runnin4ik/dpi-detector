@@ -255,10 +255,40 @@ enum_builder! {
         MLKEM1024 => 0x0202,
         secp256r1MLKEM768 => 0x11eb,
         X25519MLKEM768 => 0x11ec,
+        secp384r1MLKEM1024 => 0x11ed,
     }
 }
 
 impl NamedGroup {
+    /// Which named groups servers prefer for key exchange.
+    ///
+    /// Returns a rank as a `u8`, with lower values indicating higher preference.
+    pub(crate) fn rank(self) -> u8 {
+        use NamedGroup::*;
+        match self {
+            // Groups that include a post-quantum key exchange component are ranked lowest.
+            MLKEM512 | MLKEM768 | MLKEM1024 | secp256r1MLKEM768 | X25519MLKEM768
+            | secp384r1MLKEM1024 => 0,
+            // Next, rank groups that don't include weakened elliptic curves.
+            secp384r1 | secp521r1 | X448 => 1,
+            // All other groups are ranked lowest.
+            secp256r1 | X25519 | FFDHE2048 | FFDHE3072 | FFDHE4096 | FFDHE6144 | FFDHE8192
+            | Unknown(_) => 2,
+        }
+    }
+
+    /// Whether this `NamedGroup` is believed to be secure against a quantum computer.
+    pub const fn post_quantum_secure(&self) -> bool {
+        matches!(
+            *self,
+            Self::MLKEM512
+                | Self::MLKEM768
+                | Self::MLKEM1024
+                | Self::secp256r1MLKEM768
+                | Self::X25519MLKEM768
+        )
+    }
+
     /// Return the key exchange algorithm associated with this `NamedGroup`
     pub fn key_exchange_algorithm(self) -> KeyExchangeAlgorithm {
         match u16::from(self) {
@@ -459,6 +489,26 @@ pub(crate) mod tests {
             CertificateStatusType::OCSP,
             CertificateStatusType::OCSP,
         );
+    }
+
+    #[test]
+    fn test_is_post_quantum() {
+        for group in [
+            NamedGroup::MLKEM768,
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::secp256r1MLKEM768,
+        ] {
+            assert!(group.post_quantum_secure(), "{group:?}");
+        }
+
+        for group in [
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::FFDHE2048,
+            NamedGroup::Unknown(0xfe00),
+        ] {
+            assert!(!group.post_quantum_secure(), "{group:?}");
+        }
     }
 
     pub(crate) fn test_enum8<T: for<'a> Codec<'a>>(first: T, last: T) {

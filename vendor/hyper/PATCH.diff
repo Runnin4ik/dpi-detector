@@ -1,6 +1,6 @@
-diff -ruN --strip-trailing-cr -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock -x Cargo.toml.orig a/src/ext/mod.rs b/src/ext/mod.rs
---- a/src/ext/mod.rs	2026-09-25 04:47:59.362510500 +0300
-+++ b/src/ext/mod.rs	2026-09-25 04:47:59.940102200 +0300
+diff -ruN --strip-trailing-cr -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock -x Cargo.toml.orig -x PATCH.diff -x README-PATCH.md a/src/ext/mod.rs b/src/ext/mod.rs
+--- a/src/ext/mod.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/ext/mod.rs	2026-12-25 12:55:40.093051500 +0300
 @@ -156,9 +156,47 @@
  /// ```
  ///
@@ -77,7 +77,7 @@ diff -ruN --strip-trailing-cr -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock
      where
          N: IntoHeaderName,
      {
-@@ -296,3 +336,35 @@
+@@ -261,3 +301,35 @@
          self.entry_order.iter()
      }
  }
@@ -113,10 +113,10 @@ diff -ruN --strip-trailing-cr -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock
 +        assert_eq!(spellings, [b"x-Bread".as_slice(), b"X-BREAD".as_slice()]);
 +    }
 +}
-diff -ruN --strip-trailing-cr -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock -x Cargo.toml.orig a/src/proto/h1/role.rs b/src/proto/h1/role.rs
---- a/src/proto/h1/role.rs	2026-09-25 04:47:59.450514000 +0300
-+++ b/src/proto/h1/role.rs	2026-09-25 04:48:00.100821200 +0300
-@@ -2614,6 +2614,45 @@
+diff -ruN --strip-trailing-cr -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock -x Cargo.toml.orig -x PATCH.diff -x README-PATCH.md a/src/proto/h1/role.rs b/src/proto/h1/role.rs
+--- a/src/proto/h1/role.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/proto/h1/role.rs	2026-12-25 12:55:40.097964700 +0300
+@@ -2952,6 +2952,45 @@
          );
      }
      #[test]

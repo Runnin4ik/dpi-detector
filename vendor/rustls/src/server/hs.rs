@@ -567,7 +567,7 @@ impl ExpectClientHello {
                 .provider
                 .kx_groups
                 .iter()
-                .find(|skxg| {
+                .find(|&&skxg| {
                     skxg.usable_for_version(selected_version) && skxg.name() == *offered_group
                 });
 
@@ -581,7 +581,9 @@ impl ExpectClientHello {
                 }
             }
 
-            supported_groups.push(supported);
+            if let Some(&supported) = supported {
+                supported_groups.push(supported);
+            }
         }
 
         let first_supported_dhe_kxg = if selected_version == ProtocolVersion::TLSv1_2 {
@@ -641,26 +643,36 @@ impl ExpectClientHello {
         }
         .ok_or(PeerIncompatible::NoCipherSuitesInCommon)?;
 
-        // Finally, choose a key exchange group that is compatible with the selected cipher
-        // suite.
-        let maybe_skxg = supported_groups
-            .iter()
-            .find_map(|maybe_skxg| match maybe_skxg {
-                Some(skxg) => suite
-                    .usable_for_kx_algorithm(skxg.name().key_exchange_algorithm())
-                    .then_some(*skxg),
-                None => None,
-            });
+        // Finally, choose a key exchange group that is compatible with the selected cipher suite.
+        // Determine the preferred key exchange group based on our preference ranking.
+        let mut preferred_group = None::<&'static dyn SupportedKxGroup>;
+        supported_groups.retain(|&skxg| {
+            if !suite.usable_for_kx_algorithm(skxg.name().key_exchange_algorithm()) {
+                return false;
+            }
 
+            match preferred_group {
+                // Higher `rank()` means worse, so overwrite if `preferred` > current `skxg`
+                Some(preferred) if preferred.name().rank() > skxg.name().rank() => {
+                    preferred_group = Some(skxg)
+                }
+                None => preferred_group = Some(skxg),
+                Some(_) => {}
+            }
+
+            true
+        });
+
+        let skxg = preferred_group.or(supported_groups.first().copied());
         if selected_version == ProtocolVersion::TLSv1_3 {
             // This unwrap is structurally guaranteed by the early return for `!ffdhe_possible && !ecdhe_possible`
-            return Ok((*suite, *maybe_skxg.unwrap()));
+            return Ok((*suite, skxg.unwrap()));
         }
 
         // For TLS1.2, the server can unilaterally choose a DHE group if it has one and
         // there was no better option.
-        match maybe_skxg {
-            Some(skxg) => Ok((*suite, *skxg)),
+        match skxg {
+            Some(skxg) => Ok((*suite, skxg)),
             None if suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE) => {
                 // If kx for the selected cipher suite is DHE and no DHE groups are specified in the extension,
                 // the server is free to choose DHE params, we choose the first DHE kx group of the provider.
@@ -676,7 +688,6 @@ impl ExpectClientHello {
 }
 
 pub(super) struct PreviousClientHello {
-    pub(super) offered_psk: bool,
     pub(super) suite: CipherSuite,
 }
 
