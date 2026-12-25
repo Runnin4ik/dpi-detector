@@ -51,11 +51,12 @@ chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
-# Only for the errno constants the classifier compares against: they are the
-# platform's own numbers, and hardcoding them per architecture is how the MIPS
-# (and macOS, and SPARC) values got missed. Already in the graph through
-# `crossterm`/`console` (and the `rustix` they pull in), so this adds no code to
-# the binary.
+[target.'cfg(not(windows))'.dependencies]
+# Only for the errno constants the classifier compares against (plus `net::bind`
+# and `net::icmp_err` on Unix): they are the platform's own numbers, and
+# hardcoding them per architecture is how the MIPS (and macOS, and SPARC) values
+# got missed. Already in the graph through `crossterm`/`console` (and the
+# `rustix` they pull in), so this adds no code to the binary.
 libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

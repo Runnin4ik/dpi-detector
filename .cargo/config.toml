@@ -22,8 +22,16 @@ linker = "rust-lld"
 #                           release. Measured for scale: a clean dev build is
 #                           1078 MiB, of which 434 MiB is `.rlib` and 165 MiB
 #                           `.rmeta`.
-#   sccache, mold           no benefit at one codegen unit with fat LTO, and
-#                           mold is ELF-only while these rows link with rust-lld.
+#   sccache                 no benefit at one codegen unit with fat LTO.
+#   mold                    3.1.0 added beta Windows COFF support (`mold-link.exe`),
+#                           but it is slower than `rust-lld` on this ~7 MB binary
+#                           and brings no benefit at one codegen unit with fat LTO.
+#                           Measured on Windows x86_64 (interleaved, steady state,
+#                           `rust-lld` vs `mold-link.exe` 3.1.0): `release-local`
+#                           1.82 / 1.55 s vs 1.94 / 1.78 s, `dpi-detector` dev
+#                           test 2.13 / 1.91 s vs 3.05 / 3.12 s, `dpi-core` dev
+#                           test 3.21 s vs 4.59 s. `mold-link` also needs LLVM's
+#                           `LTO.dll` on `PATH` for ThinLTO/Full LTO.
 
 # The C sources (`ring` is the only C in the graph) must sit on the same ISA
 # floor rustc's target spec gives the Rust sources, `x86-64`/SSE2. Nothing in
