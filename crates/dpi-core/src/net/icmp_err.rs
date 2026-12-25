@@ -92,7 +92,10 @@ impl Watch {
     fn record(&self, dst: Ipv4Addr, code: IcmpCode) {
         let mut seen = self.seen.lock();
         if seen.len() >= VERDICT_LIMIT {
-            seen.clear();
+            seen.retain(|_, entry| entry.at.elapsed() < VERDICT_TTL);
+            if seen.len() >= VERDICT_LIMIT {
+                seen.clear();
+            }
         }
         seen.insert(dst, Seen { code, at: Instant::now() });
     }
@@ -128,28 +131,51 @@ cfg_select! {
         /// Opens the raw socket and reads it on a thread of its own. `None` when the
         /// privileges are not there — the detector keeps working without a watcher.
         fn start() -> Option<Arc<Watch>> {
-            let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP) };
+            // SAFETY: `socket(2)` returns a fresh descriptor owned by this process
+            // or -1 on error; `SOCK_CLOEXEC` prevents leaking it across exec.
+            let fd = unsafe {
+                libc::socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::IPPROTO_ICMP)
+            };
             if fd < 0 {
                 return None;
             }
             let watch = Arc::new(Watch { seen: Mutex::new(HashMap::new()) });
             let sink = Arc::clone(&watch);
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("icmp-watch".to_string())
                 .spawn(move || {
                     let mut packet = [0u8; 1024];
                     loop {
-                        let read = unsafe { libc::recv(fd, packet.as_mut_ptr().cast(), packet.len(), 0) };
-                        if read <= 0 {
+                        // SAFETY: `fd` is owned exclusively by this thread and
+                        // `packet` is a valid writable buffer of `packet.len()` bytes.
+                        let read = unsafe {
+                            libc::recv(fd, packet.as_mut_ptr().cast(), packet.len(), 0)
+                        };
+                        if read < 0 {
+                            if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        if read == 0 {
                             break;
                         }
                         if let Some((dst, code)) = parse_icmp(&packet[..read as usize]) {
                             sink.record(dst, code);
                         }
                     }
+                    // SAFETY: `fd` was returned by `socket(2)` above and is not used
+                    // after this point.
                     unsafe { libc::close(fd) };
-                })
-                .ok()?;
+                });
+            if spawned.is_err() {
+                // SAFETY: `spawn` failed before the thread started, so closing `fd`
+                // here releases the descriptor without double-closing.
+                unsafe { libc::close(fd) };
+                return None;
+            }
             Some(watch)
         }
     }
@@ -279,5 +305,52 @@ mod tests {
         let mut packet = unreachable(DEST_UNREACH, 13, [1, 1, 1, 1]);
         packet[0] = 0x44;
         assert_eq!(parse_icmp(&packet), None);
+    }
+
+    /// Reaching `VERDICT_LIMIT` with stale entries must evict only the expired
+    /// ones so recent verdicts survive; only a full table of live entries falls
+    /// back to clearing.
+    #[test]
+    fn record_evicts_expired_verdicts_before_clearing_live_ones() {
+        let watch = Watch { seen: Mutex::new(HashMap::new()) };
+        let live_dst = Ipv4Addr::new(192, 0, 2, 1);
+        let new_dst = Ipv4Addr::new(192, 0, 2, 2);
+
+        if let Some(expired) = Instant::now().checked_sub(VERDICT_TTL + Duration::from_secs(1)) {
+            {
+                let mut seen = watch.seen.lock();
+                for i in 0..(VERDICT_LIMIT - 1) {
+                    seen.insert(
+                        Ipv4Addr::new(198, 51, 100, i as u8),
+                        Seen { code: IcmpCode::ADMIN_PROHIBITED, at: expired },
+                    );
+                }
+                seen.insert(live_dst, Seen { code: IcmpCode::ADMIN_PROHIBITED, at: Instant::now() });
+            }
+            watch.record(new_dst, IcmpCode::ADMIN_PROHIBITED);
+            assert_eq!(
+                watch.verdict(live_dst),
+                Some(IcmpCode::ADMIN_PROHIBITED),
+                "a live verdict must survive when expired entries can be evicted"
+            );
+            assert_eq!(watch.verdict(new_dst), Some(IcmpCode::ADMIN_PROHIBITED));
+            assert_eq!(watch.seen.lock().len(), 2);
+        }
+
+        // A table filled entirely with live entries still bounds memory by clearing.
+        {
+            let mut seen = watch.seen.lock();
+            seen.clear();
+            let now = Instant::now();
+            for i in 0..VERDICT_LIMIT {
+                seen.insert(
+                    Ipv4Addr::new(203, 0, 113, i as u8),
+                    Seen { code: IcmpCode::ADMIN_PROHIBITED, at: now },
+                );
+            }
+        }
+        watch.record(new_dst, IcmpCode::ADMIN_PROHIBITED);
+        assert_eq!(watch.seen.lock().len(), 1);
+        assert_eq!(watch.verdict(new_dst), Some(IcmpCode::ADMIN_PROHIBITED));
     }
 }

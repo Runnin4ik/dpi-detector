@@ -86,6 +86,30 @@ pub(crate) fn tui_available() -> bool {
     true
 }
 
+/// Restores the cursor and leaves raw mode on drop, so an early return, a
+/// cancelled future, or a panic cannot leave the terminal stuck in raw mode
+/// with the cursor hidden.
+pub(crate) struct RawModeGuard;
+
+impl RawModeGuard {
+    pub(crate) fn enter() -> Option<Self> {
+        if enable_raw_mode().is_err() {
+            return None;
+        }
+        let mut out = std::io::stdout();
+        let _ = execute!(out, crossterm::cursor::Hide);
+        Some(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let mut out = std::io::stdout();
+        let _ = execute!(out, crossterm::cursor::Show);
+        let _ = disable_raw_mode();
+    }
+}
+
 pub(crate) async fn run_interactive_menu(
     initial_lang: Language,
     profile: RegionProfile,
@@ -95,21 +119,15 @@ pub(crate) async fn run_interactive_menu(
     badge: &str,
     latest_slot: &VersionSlot,
 ) -> MenuResult {
-    if enable_raw_mode().is_err() {
-        // No terminal to draw on: no menu was shown, so no run was chosen.
-        return MenuResult::Quit;
-    }
-    let mut out = std::io::stdout();
     // Nothing is cleared: the frame is painted at the cursor and repainted in
     // place (`frame_home`), so everything a run printed above it stays on
     // screen and in the scrollback.
-    let _ = execute!(out, crossterm::cursor::Hide);
+    let Some(_guard) = RawModeGuard::enter() else {
+        // No terminal to draw on: no menu was shown, so no run was chosen.
+        return MenuResult::Quit;
+    };
 
-    let result = run_menu_loop(initial_lang, profile, cfg, saved, tests_start, badge, latest_slot).await;
-
-    let _ = execute!(out, crossterm::cursor::Show);
-    let _ = disable_raw_mode();
-    result
+    run_menu_loop(initial_lang, profile, cfg, saved, tests_start, badge, latest_slot).await
 }
 
 
@@ -666,7 +684,7 @@ fn hotkey_row(msg: &Messages, lang: Language, plain: bool) -> String {
     super::keycap_row(lang, plain, &[
         ("↑↓/WS", msg.menu_hw_row, "46"),
         ("←→/AD", msg.menu_hw_change, "46"),
-        ("0-8", msg.menu_hw_tests, "46"),
+        ("0-7", msg.menu_hw_tests, "46"),
         ("Enter", msg.menu_hw_start, "42"),
         ("Q", msg.menu_hw_quit, "41"),
     ])
@@ -778,6 +796,9 @@ mod tests {
                         );
                     }
                     assert!(!visible.contains('│') && !visible.contains('|'), "footer has a bar: {visible}");
+                    // The menu exposes digits 0..=7; the hint must match them.
+                    assert!(visible.contains("0-7"), "footer must advertise 0-7: {visible}");
+                    assert!(!visible.contains("0-8"), "menu has no digit 8 row: {visible}");
                 }
             }
         }

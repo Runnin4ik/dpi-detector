@@ -1,4 +1,4 @@
-//! Test 7: the throughput of the YouTube delivery node the player is steered
+//! Test 8: the throughput of the YouTube delivery node the player is steered
 //! to, measured from outside the browser.
 //!
 //! The player is handed a signed URL that names a cluster's delivery node, so
@@ -46,23 +46,25 @@
 //! named `rr1`…`rr3` and nothing above, while the rest of its nodes answered
 //! without a name at all, which is why the two passes complement each other.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use crate::classify::{
-    classify_connect_error_full, DpiProbeStream, DpiProbeTracker, Detail, DpiStatus, ProbeStage,
+    classify_connect_error_full, classify_read_error, Detail, DpiProbeStream, DpiProbeTracker,
+    DpiStatus, ProbeStage,
 };
 use crate::config::AppConfig;
 use crate::net::connector::{DpiTlsConnector, RustlsConnector};
 use crate::net::fingerprint::{http_identity, TlsFingerprint};
-use crate::net::http::request_headers;
+use crate::net::http::{hyper_err_info, request_headers};
 use crate::net::tcp::dial_tcp;
 use crate::net::tls::{server_name, TlsProfile};
 use crate::probe::domains::{resolve_ip, IpFamily};
@@ -368,6 +370,79 @@ pub async fn measure(
     fetch(cfg, source, target, SPEED_BYTES, SPEED_TIMEOUT, sem).await
 }
 
+/// Classifies a TLS handshake failure, preferring the `DpiProbeTracker` verdict
+/// recorded on the stream (Rule 3) before falling back to the OS/stack error.
+fn classify_handshake_error(
+    tracker: &DpiProbeTracker,
+    err: &std::io::Error,
+) -> (DpiStatus, Detail) {
+    let (tracked, bytes_recv) = {
+        let st = tracker.state.lock();
+        (
+            st.last_status.map(|status| {
+                (status, st.last_error_msg.clone().unwrap_or(Detail::RstHello))
+            }),
+            st.bytes_recv,
+        )
+    };
+    match tracked {
+        Some(verdict) => verdict,
+        None => classify_connect_error_full(
+            &err.to_string(),
+            err.raw_os_error(),
+            Some(err.kind()),
+            bytes_recv,
+            ProbeStage::TlsHandshake,
+        ),
+    }
+}
+
+/// Streams a response body until `limit` bytes have arrived, the stream ends,
+/// an error occurs, or `op_deadline` expires. Returns the byte count (capped at
+/// `limit`) and any terminal read error/timeout so callers never report an
+/// incomplete failed transfer as `DpiStatus::Ok`.
+async fn read_speed_body<B>(
+    body: &mut B,
+    limit: u64,
+    op_deadline: tokio::time::Instant,
+    err_info: impl Fn(&B::Error) -> (String, Option<i32>, Option<std::io::ErrorKind>),
+) -> (u64, Option<(DpiStatus, Detail)>)
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let mut bytes = 0u64;
+    while bytes < limit {
+        match timeout_at(op_deadline, body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    bytes = bytes.saturating_add(data.len() as u64).min(limit);
+                }
+            }
+            Ok(Some(Err(e))) => {
+                let (msg, os_code, os_kind) = err_info(&e);
+                let (s, d) = classify_read_error(
+                    &msg,
+                    os_code,
+                    os_kind,
+                    usize::try_from(bytes).unwrap_or(usize::MAX),
+                );
+                return (bytes, Some((s, d)));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return (
+                    bytes,
+                    Some((
+                        DpiStatus::ReadTimeout,
+                        Detail::at_kb(Detail::ReadTimeoutWord, bytes as f64 / 1024.0),
+                    )),
+                );
+            }
+        }
+    }
+    (bytes, None)
+}
+
 /// The fetch both a measurement and a walk probe use: a ranged `GET` of the
 /// signed URL under the browser's hello, counting bytes as they arrive.
 async fn fetch(
@@ -386,7 +461,8 @@ async fn fetch(
     let addr = std::net::SocketAddr::new(ip, 443);
 
     let started = Instant::now();
-    let tcp = match dial_tcp(&addr, Duration::from_secs_f64(cfg.timeout)).await {
+    let op_deadline = tokio::time::Instant::from_std(started + deadline);
+    let tcp = match dial_tcp(&addr, Duration::from_secs_f64(cfg.timeout).min(deadline)).await {
         Ok(stream) => stream,
         Err(e) => {
             let (status, detail) = e.verdict();
@@ -402,19 +478,12 @@ async fn fetch(
         Err(e) => return SpeedAttempt::failed(DpiStatus::Err, Detail::Other(format!("bad SNI: {e}"))),
     };
     let tracker = DpiProbeTracker::new();
-    let probe_stream = DpiProbeStream::new(tcp, tracker);
-    let tls = match timeout(deadline, connector.connect(name, probe_stream)).await {
+    let probe_stream = DpiProbeStream::new(tcp, tracker.clone());
+    let tls = match timeout_at(op_deadline, connector.connect(name, probe_stream)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
-            let msg = e.to_string();
-            tracing::debug!("speed: {} ({ip}) handshake: {msg}", target.host);
-            let (status, detail) = classify_connect_error_full(
-                &msg,
-                e.raw_os_error(),
-                Some(e.kind()),
-                0,
-                ProbeStage::TlsHandshake,
-            );
+            tracing::debug!("speed: {} ({ip}) handshake: {e}", target.host);
+            let (status, detail) = classify_handshake_error(&tracker, &e);
             return SpeedAttempt::failed(status, detail);
         }
         Err(_) => {
@@ -423,10 +492,21 @@ async fn fetch(
         }
     };
 
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(tls)).await {
-        Ok(pair) => pair,
-        Err(e) => {
+    let (mut sender, conn) = match timeout_at(
+        op_deadline,
+        hyper::client::conn::http1::handshake(TokioIo::new(tls)),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
             return SpeedAttempt::failed(DpiStatus::Err, Detail::Other(format!("http1: {e}")));
+        }
+        Err(_) => {
+            return SpeedAttempt::failed(
+                DpiStatus::Timeout,
+                Detail::TimeoutStage { stage: ProbeStage::TlsConnected.as_str().to_string() },
+            );
         }
     };
     tokio::spawn(async move {
@@ -460,13 +540,14 @@ async fn fetch(
         }
     };
 
-    let mut response = match timeout(deadline, sender.send_request(request)).await {
+    let mut response = match timeout_at(op_deadline, sender.send_request(request)).await {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => {
+            let (msg, os_code, os_kind) = hyper_err_info(&e);
             let (status, detail) = classify_connect_error_full(
-                &e.to_string(),
-                None,
-                None,
+                &msg,
+                os_code,
+                os_kind,
                 0,
                 ProbeStage::ReadingData,
             );
@@ -508,14 +589,23 @@ async fn fetch(
         };
     }
 
-    let mut bytes = 0u64;
-    while let Ok(Some(frame)) = timeout(deadline, response.body_mut().frame()).await {
-        let Ok(frame) = frame else { break };
-        if let Some(data) = frame.data_ref() {
-            bytes += data.len() as u64;
-        }
-    }
+    let (bytes, body_err) =
+        read_speed_body(response.body_mut(), limit, op_deadline, hyper_err_info).await;
     let ms = started.elapsed().as_millis() as u64;
+    if let Some((err_status, err_detail)) = body_err {
+        tracing::debug!(
+            "speed: {} ({ip}) body failed after {bytes} bytes in {ms} ms: {err_detail:?}",
+            target.host
+        );
+        return SpeedAttempt {
+            status: err_status,
+            detail: err_detail,
+            bytes,
+            ttfb_ms: Some(ttfb_ms),
+            ms,
+            location_host: None,
+        };
+    }
     if bytes == 0 {
         // The status promised a body and none came: the same silence a cut
         // transfer shows, and the row must say so rather than print 0 MB/s as
@@ -644,7 +734,7 @@ pub async fn scan_cluster(
     base: std::net::IpAddr,
     bits: u8,
     skip: &[std::net::IpAddr],
-    gate: &std::sync::Arc<Semaphore>,
+    gate: &Arc<Semaphore>,
 ) -> Option<ScanReport> {
     let std::net::IpAddr::V4(base) = base else {
         tracing::warn!("scan: {base} is IPv6, and a walk covers IPv4 blocks only");
@@ -660,7 +750,9 @@ pub async fn scan_cluster(
         .collect();
     let total = queue.len();
     let mut queue = queue.into_iter();
-    let deadline = Instant::now() + SCAN_BUDGET;
+    let cfg = Arc::new(cfg.clone());
+    let source = Arc::new(source.clone());
+    let deadline = tokio::time::Instant::now() + SCAN_BUDGET;
     let mut set: tokio::task::JoinSet<Option<SpeedTarget>> = tokio::task::JoinSet::new();
     let mut targets = Vec::new();
     let mut scanned = 0usize;
@@ -668,21 +760,32 @@ pub async fn scan_cluster(
     loop {
         while !cut && set.len() < SCAN_CONCURRENCY {
             let Some(address) = queue.next() else { break };
-            if Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 cut = true;
                 break;
             }
             scanned += 1;
-            let cfg = cfg.clone();
-            let source = source.clone();
-            let gate = std::sync::Arc::clone(gate);
+            let cfg = Arc::clone(&cfg);
+            let source = Arc::clone(&source);
+            let gate = Arc::clone(gate);
             set.spawn(async move { probe(&cfg, &source, address, &gate).await });
         }
-        let Some(joined) = set.join_next().await else {
+        if cut {
+            set.abort_all();
             break;
-        };
-        if let Ok(Some(target)) = joined {
-            targets.push(target);
+        }
+        if set.is_empty() {
+            break;
+        }
+        match timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok(Some(target)))) => targets.push(target),
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                cut = true;
+                set.abort_all();
+                break;
+            }
         }
     }
     targets.sort_by_key(|target| target.address);
@@ -781,14 +884,14 @@ async fn fetch_text(
     if !status.is_success() {
         return Err(format!("http {}", status.as_u16()));
     }
-    let collected = timeout(SPEED_TIMEOUT, response.into_body().collect())
-        .await
-        .map_err(|_| "body timed out".to_string())?
-        .map_err(|e| format!("body: {e}"))?;
+    let collected = timeout(
+        SPEED_TIMEOUT,
+        Limited::new(response.into_body(), cap).collect(),
+    )
+    .await
+    .map_err(|_| "body timed out".to_string())?
+    .map_err(|e| format!("body: {e}"))?;
     let bytes = collected.to_bytes();
-    if bytes.len() > cap {
-        return Err(format!("body {} bytes over the {cap} cap", bytes.len()));
-    }
     String::from_utf8(bytes.to_vec()).map_err(|_| "body is not UTF-8".to_string())
 }
 
@@ -887,6 +990,97 @@ mod tests {
             ]
         );
         assert!(name_variants("r1.example.googlevideo.com", 4).is_empty());
+    }
+
+    struct TestBody {
+        chunks: std::collections::VecDeque<Result<Bytes, std::io::Error>>,
+        stall_at_end: bool,
+    }
+
+    impl hyper::body::Body for TestBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            if let Some(item) = self.chunks.pop_front() {
+                return std::task::Poll::Ready(Some(item.map(hyper::body::Frame::data)));
+            }
+            if self.stall_at_end {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(None)
+            }
+        }
+    }
+
+    fn io_err_info(e: &std::io::Error) -> (String, Option<i32>, Option<std::io::ErrorKind>) {
+        (e.to_string(), e.raw_os_error(), Some(e.kind()))
+    }
+
+    /// A body larger than `limit` must stop at `limit`, and a mid-body error or
+    /// timeout must surface as an error rather than being reported as `DpiStatus::Ok`.
+    #[tokio::test]
+    async fn test_read_speed_body_caps_limit_and_reports_incomplete_failures() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        // Oversized response: capped at `limit` and does not consume later chunks.
+        let mut oversized = TestBody {
+            chunks: std::collections::VecDeque::from([
+                Ok(Bytes::from(vec![b'x'; 64])),
+                Ok(Bytes::from(vec![b'y'; 64])),
+            ]),
+            stall_at_end: false,
+        };
+        let (bytes, err) = read_speed_body(&mut oversized, 32, deadline, io_err_info).await;
+        assert_eq!(bytes, 32);
+        assert_eq!(err, None);
+        assert_eq!(oversized.chunks.len(), 1, "reading stopped once limit was reached");
+
+        // Mid-body connection reset: preserves received bytes and returns TcpRst.
+        let mut reset_body = TestBody {
+            chunks: std::collections::VecDeque::from([
+                Ok(Bytes::from(vec![b'a'; 16])),
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            ]),
+            stall_at_end: false,
+        };
+        let (bytes, err) = read_speed_body(&mut reset_body, 1024, deadline, io_err_info).await;
+        assert_eq!(bytes, 16);
+        assert!(matches!(err, Some((DpiStatus::TcpRst, _))));
+
+        // Mid-body stall past op_deadline: preserves received bytes and returns ReadTimeout.
+        let mut stalled = TestBody {
+            chunks: std::collections::VecDeque::from([Ok(Bytes::from(vec![b'b'; 24]))]),
+            stall_at_end: true,
+        };
+        let short_deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        let (bytes, err) = read_speed_body(&mut stalled, 1024, short_deadline, io_err_info).await;
+        assert_eq!(bytes, 24);
+        assert!(matches!(err, Some((DpiStatus::ReadTimeout, _))));
+    }
+
+    /// Rule 3: handshake failure classification must inspect `DpiProbeTracker`
+    /// so an EOF/RST right after ClientHello classifies as `TlsRst`.
+    #[test]
+    fn test_classify_handshake_error_uses_tracker_verdict() {
+        let tracker = DpiProbeTracker::new();
+        tracker.record_error(DpiStatus::TlsRst, Detail::StreamEofHello);
+        let err = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected eof");
+        assert_eq!(
+            classify_handshake_error(&tracker, &err),
+            (DpiStatus::TlsRst, Detail::StreamEofHello)
+        );
+    }
+
+    /// Rule 2: `Limited::new(..., cap).collect()` rejects oversized bodies
+    /// during streaming rather than buffering them whole before checking `cap`.
+    #[tokio::test]
+    async fn test_limited_rejects_body_over_cap() {
+        let body = Full::new(Bytes::from(vec![b'z'; 128]));
+        assert!(Limited::new(body, 64).collect().await.is_err());
     }
 }
 

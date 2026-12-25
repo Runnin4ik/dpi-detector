@@ -528,6 +528,39 @@ fn on_socket_error(
     Some(classified)
 }
 
+/// First packet number for the next retransmit flight: strictly past the last
+/// packet sent in the current flight (`first_pn..first_pn + flight_len`), so
+/// Chromium (`initial_pn = 1`) does not collide with its own first flight and
+/// Firefox (`NeqoRandom`) does not jump backwards.
+fn next_flight_pn(first_pn: u64, flight_len: usize) -> u64 {
+    first_pn.saturating_add(flight_len as u64)
+}
+
+/// Resolves the probe's final outcome after the receive loop ends.
+///
+/// An unreadable packet proves the path carried a reply; otherwise a deferred
+/// path error (such as `Detail::IcmpTimeExceeded`) surfaces instead of being
+/// discarded as plain silence.
+fn resolve_final_verdict(
+    verdict: Verdict,
+    unreadable: usize,
+    path_error: Option<(DpiStatus, Detail)>,
+) -> Result<(DpiStatus, Detail), (DpiStatus, Detail)> {
+    let (status, detail) = verdict.finish();
+    if status == DpiStatus::QuicDrop {
+        if unreadable > 0 {
+            // The endpoint answered and the probe could not open the answer: the
+            // path works, and "no reply to the Initial" would say the opposite.
+            return Ok((DpiStatus::QuicClosed, Detail::QuicUnreadableReply));
+        }
+        if let Some(err_verdict) = path_error {
+            return Err(err_verdict);
+        }
+        return Err((status, detail));
+    }
+    Ok((status, detail))
+}
+
 /// One address: the datagram, the window, and the verdict.
 ///
 /// `Err` is a transport failure — the socket's own error — and `Ok` a verdict
@@ -555,8 +588,9 @@ async fn probe_addr(
     crate::net::tls::server_name(sni)
         .map_err(|error| (DpiStatus::Err, Detail::Other(format!("bad SNI: {error}"))))?;
     let hello = quic_hello(fingerprint, sni, &scid, variant);
+    let first_pn = first_packet_number(shape.initial_pn);
     let mut flight =
-        quic::client_initials(&keys, &dcid, &scid, &hello, first_packet_number(shape.initial_pn), datagram)
+        quic::client_initials(&keys, &dcid, &scid, &hello, first_pn, datagram)
             .map_err(|error| (DpiStatus::Err, Detail::Other(error.to_string())))?;
 
     let socket = udp_socket(&addr)
@@ -565,15 +599,15 @@ async fn probe_addr(
     // Connected, so the kernel hands the ICMP verdict of this destination to
     // this socket instead of to whoever reads next.
     socket.connect(addr).await.map_err(|error| quic_socket_verdict(&error, None))?;
+    // The watcher is opened before the first packet goes on the wire, the way
+    // `dial_tcp` does it: an ICMP verdict that arrives for the first datagram
+    // is missed if the watcher starts after `send`.
+    crate::net::icmp_err::ensure_started();
     // A browser hello is bigger than one datagram, so the flight is usually two
     // or three packets; they go out in order, as the CRYPTO offsets expect.
     for datagram in &flight {
         socket.send(datagram).await.map_err(|error| quic_socket_verdict(&error, None))?;
     }
-
-    // The watcher is opened before the first packet can fail, the way `dial_tcp`
-    // does it: a verdict that arrives with the failure is too late to catch.
-    crate::net::icmp_err::ensure_started();
 
     let deadline = Instant::now() + timeout_dur;
     let mut verdict = Verdict::default();
@@ -595,7 +629,7 @@ async fn probe_addr(
     // flight. Removing the key share from `chrome146` (`--burst-variant
     // key-shares:0x001d`) moved it from 0.1 s to 0.7 s; padding `chrome116` to
     // 1500 bytes moved it back. Cloudflare's edge answers either size at once.
-    let mut next_pn = flight.len() as u64;
+    let mut next_pn = next_flight_pn(first_pn, flight.len());
     let mut next_retransmit = Instant::now() + PTO_FIRST;
     let mut retransmits: u32 = 0;
     let mut unreadable: usize = 0;
@@ -609,7 +643,7 @@ async fn probe_addr(
         if retransmits < retransmits_allowed && !verdict.settled() && now >= next_retransmit {
             flight = quic::client_initials(&keys, &dcid, &scid, &hello, next_pn, datagram)
                 .map_err(|error| (DpiStatus::Err, Detail::Other(error.to_string())))?;
-            next_pn += flight.len() as u64;
+            next_pn = next_flight_pn(next_pn, flight.len());
             for datagram in &flight {
                 // A send that fails mid-flight is not fatal: the window is still
                 // open and the reply may already be on its way.
@@ -657,17 +691,7 @@ async fn probe_addr(
             }
         }
     }
-    let (mut status, mut detail) = verdict.finish();
-    if status == DpiStatus::QuicDrop && unreadable > 0 {
-        // The endpoint answered and the probe could not open the answer: the
-        // path works, and "no reply to the Initial" would say the opposite.
-        status = DpiStatus::QuicClosed;
-        detail = Detail::QuicUnreadableReply;
-    }
-    if status == DpiStatus::QuicDrop {
-        return Err((status, detail));
-    }
-    Ok((status, detail))
+    resolve_final_verdict(verdict, unreadable, path_error)
 }
 
 /// One QUIC attempt for a caller that fires many of them: the column's own
@@ -1253,5 +1277,91 @@ mod tests {
             assert_eq!(status, DpiStatus::Refused, "errno {errno}");
             assert_eq!(detail, Detail::QuicPortUnreachable, "errno {errno}");
         }
+    }
+
+    /// Retransmit packet numbers must start strictly past the first flight:
+    /// setting `next_pn = flight.len()` caused Chromium (`initial_pn = 1`) to
+    /// reuse a packet number from its first flight and Firefox (`NeqoRandom`) to
+    /// jump backwards on retransmit.
+    #[test]
+    fn retransmit_packet_numbers_advance_without_collision_or_backward_jump() {
+        // Safari/ngtcp2 (0), Chromium (1), and Firefox (NeqoRandom in 1..=1024).
+        assert_eq!(next_flight_pn(0, 1), 1);
+        assert_eq!(next_flight_pn(0, 2), 2);
+        assert_eq!(next_flight_pn(1, 1), 2);
+        assert_eq!(next_flight_pn(1, 2), 3);
+        assert_eq!(next_flight_pn(500, 2), 502);
+        assert_eq!(next_flight_pn(502, 2), 504);
+
+        // Multi-packet Chrome146 flight (`initial_pn = 1`, ML-KEM splits the
+        // ClientHello across 2 datagrams): the previous `next_pn = flight.len()`
+        // produced PN 2 again for `flight2[0]`, matching `flight1[1]` byte for
+        // byte; advancing from `first_pn + flight.len()` keeps every datagram
+        // in both flights distinct.
+        let shape = quic_shape(TlsFingerprint::Chrome146);
+        let dcid = [0x11u8; 8];
+        let scid = Vec::new();
+        let keys = quic::InitialKeys::derive(&dcid).expect("initial keys");
+        let hello = quic_hello(TlsFingerprint::Chrome146, "example.com", &scid, None);
+        let first_pn = first_packet_number(shape.initial_pn);
+        assert_eq!(first_pn, 1);
+        let flight1 = quic::client_initials(
+            &keys,
+            &dcid,
+            &scid,
+            &hello,
+            first_pn,
+            usize::from(shape.initial_datagram),
+        )
+        .expect("first flight");
+        assert!(flight1.len() >= 2, "Chrome146 ClientHello splits across multiple Initials");
+        let next_pn = next_flight_pn(first_pn, flight1.len());
+        assert_eq!(next_pn, first_pn + flight1.len() as u64);
+        let flight2 = quic::client_initials(
+            &keys,
+            &dcid,
+            &scid,
+            &hello,
+            next_pn,
+            usize::from(shape.initial_datagram),
+        )
+        .expect("retransmit flight");
+        for pkt1 in &flight1 {
+            for pkt2 in &flight2 {
+                assert_ne!(pkt1, pkt2, "retransmit must not collide with a first-flight PN");
+            }
+        }
+    }
+
+    /// A deferred `path_error` (such as `Detail::IcmpTimeExceeded`) must surface
+    /// when the receive loop ends in `QuicDrop` with no unreadable packets,
+    /// instead of being silently discarded.
+    #[test]
+    fn path_error_surfaces_when_probe_ends_in_silent_drop() {
+        let icmp = Some((DpiStatus::HostUnreach, Detail::IcmpTimeExceeded));
+        assert_eq!(
+            resolve_final_verdict(Verdict::default(), 0, icmp.clone()),
+            Err((DpiStatus::HostUnreach, Detail::IcmpTimeExceeded)),
+        );
+        // An unreadable reply proves the endpoint answered, outranking a stray ICMP.
+        assert_eq!(
+            resolve_final_verdict(Verdict::default(), 1, icmp.clone()),
+            Ok((DpiStatus::QuicClosed, Detail::QuicUnreadableReply)),
+        );
+        // A real ServerHello outranks any deferred path error.
+        let mut ok_verdict = Verdict::default();
+        ok_verdict.absorb(ServerReply::Initial(vec![Frame::Crypto {
+            offset: 0,
+            data: server_hello([0x33; 32]),
+        }]));
+        assert_eq!(
+            resolve_final_verdict(ok_verdict, 0, icmp),
+            Ok((DpiStatus::QuicOk, Detail::QuicServerHello)),
+        );
+        // With no path error and no packets, silence stays QuicDrop.
+        assert_eq!(
+            resolve_final_verdict(Verdict::default(), 0, None),
+            Err((DpiStatus::QuicDrop, Detail::QuicTimeout)),
+        );
     }
 }

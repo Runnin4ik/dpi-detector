@@ -2,9 +2,7 @@
 //! starts of two attempts, host and the ClientHello profiles a burst run
 //! reproduces.
 
-use crossterm::execute;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use dpi_core::config::clean_domain;
 use crate::i18n::{Language, Messages, format_bidi, get_messages};
 use dpi_core::net::fingerprint::TlsFingerprint;
@@ -19,7 +17,7 @@ use crate::render::{
     strip_ansi_len,
 };
 use crate::tui::input::{nav_key, normalize_key_char};
-use crate::screens::main::pad_width;
+use crate::screens::main::{RawModeGuard, pad_width};
 
 /// What the settings screen hands back to the runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,16 +89,9 @@ pub(crate) async fn burst_settings_menu(
     domain_count: usize,
     current_domain: Option<&str>,
 ) -> Option<BurstChoice> {
-    if enable_raw_mode().is_err() {
-        return None;
-    }
+    let _guard = RawModeGuard::enter()?;
     let msg = get_messages(lang);
-    let mut out = std::io::stdout();
-    let _ = execute!(out, crossterm::cursor::Hide);
-    let result = burst_settings_loop(&msg, lang, initial, domain_count, current_domain).await;
-    let _ = execute!(out, crossterm::cursor::Show);
-    let _ = disable_raw_mode();
-    result
+    burst_settings_loop(&msg, lang, initial, domain_count, current_domain).await
 }
 
 async fn burst_settings_loop(
@@ -144,7 +135,11 @@ async fn burst_settings_loop(
             profile_index, given, domain_count, &mut prev_max, &mut drawn,
         );
 
-        let Some(Ok(Event::Key(KeyEvent { code, modifiers, kind, .. }))) = reader.next().await else {
+        let ev = match reader.next().await {
+            Some(Ok(ev)) => ev,
+            _ => return None,
+        };
+        let Event::Key(KeyEvent { code, modifiers, kind, .. }) = ev else {
             continue;
         };
         if kind != KeyEventKind::Press {
@@ -205,10 +200,11 @@ async fn burst_settings_loop(
                 // The same cleaner the configured list goes through, so a pasted
                 // URL probes its host and an empty box means that list.
                 let domain = clean_domain(&text);
-                return Some(BurstChoice {
-                    settings: BurstSettings::clamped(attempts, timeout_secs, gap_ms, tls, alpn, profiles),
-                    domain,
-                });
+                let settings = finish_burst_settings(
+                    BurstSettings::clamped(attempts, timeout_secs, gap_ms, tls, alpn, profiles),
+                    initial,
+                );
+                return Some(BurstChoice { settings, domain });
             }
             // Left leaves the field, and outside it steps a value down.
             KeyCode::Left if editing => editing = false,
@@ -271,6 +267,13 @@ async fn burst_settings_loop(
             _ => {}
         }
     }
+}
+
+/// Preserves fields that the settings screen has no row for (`variant`) when
+/// confirming edited [`BurstSettings`].
+fn finish_burst_settings(mut settings: BurstSettings, initial: &BurstSettings) -> BurstSettings {
+    settings.variant = initial.variant.clone();
+    settings
 }
 
 /// Draws the settings screen from the editor's state. The arguments are
@@ -902,5 +905,30 @@ mod tests {
                 assert!(strip_ansi_len(&footer) <= 80, "{:?}: {footer}", lang);
             }
         }
+    }
+
+    /// Confirming the settings screen must preserve `initial.variant` (which
+    /// has no editor row) instead of dropping it to `None`.
+    #[test]
+    fn burst_settings_confirm_preserves_initial_variant() {
+        let variant = dpi_core::net::fingerprint::HelloVariant::parse("+grease")
+            .expect("valid variant");
+        let initial = BurstSettings {
+            variant: Some(variant.clone()),
+            ..BurstSettings::default()
+        };
+        let confirmed = finish_burst_settings(
+            BurstSettings::clamped(
+                5,
+                10,
+                30,
+                BurstTlsVersion::Tls13Only,
+                BurstAlpn::Http11,
+                vec![TlsFingerprint::Chrome146],
+            ),
+            &initial,
+        );
+        assert_eq!(confirmed.variant, Some(variant));
+        assert_eq!(confirmed.attempts, 5);
     }
 }

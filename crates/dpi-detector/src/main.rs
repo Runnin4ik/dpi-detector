@@ -128,6 +128,18 @@ impl Emitter {
 
 /// Language of the run, for the panic hook (which has no access to state).
 static PANIC_LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Whether `--json` is active, for the panic hook so machine runs never pause
+/// on stdin or write a crash file into cwd.
+static PANIC_JSON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Strips ANSI escapes and control bytes from panic output while preserving
+/// line breaks between panic location and payload.
+fn sanitize_panic_text(text: &str) -> String {
+    text.lines()
+        .map(crate::i18n::sanitize_peer_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 fn lang_code(lang: Language) -> u8 {
     match lang {
@@ -292,21 +304,37 @@ fn main() {
 }
 
 async fn run() {
-    // Panic hook: write crash details to file and pause so console does not instantly vanish.
+    // Seed `--json` before `parse_cli` so even an early panic respects it.
+    PANIC_JSON_MODE.store(
+        std::env::args().any(|a| a == "--json"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // Panic hook: print sanitized crash details to stderr, and only write the
+    // crash log and pause for Enter in an interactive non-JSON TTY so piped,
+    // cron, and `--json` runs never block or litter cwd.
     std::panic::set_hook(Box::new(|info| {
+        let interactive_tty = !PANIC_JSON_MODE.load(std::sync::atomic::Ordering::Relaxed)
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal();
         let msg = get_messages(lang_from_code(PANIC_LANG.load(std::sync::atomic::Ordering::Relaxed)));
-        let err_msg = format!("{}\n", msg.crash_title.replace("{}", &info.to_string()));
-        let _ = std::fs::write("dpi_detector_crash.log", &err_msg);
+        let safe_info = sanitize_panic_text(&info.to_string());
+        let err_msg = format!("{}\n", msg.crash_title.replace("{}", &safe_info));
         let mut stderr = std::io::stderr();
         let _ = stderr.write_all(err_msg.as_bytes());
-        let _ = stderr.write_all(msg.crash_press_enter.as_bytes());
-        let _ = stderr.write_all(b"\r\n");
-        let _ = stderr.flush();
-        let mut s = String::new();
-        let _ = std::io::stdin().read_line(&mut s);
+        if interactive_tty {
+            let _ = std::fs::write("dpi_detector_crash.log", &err_msg);
+            let _ = stderr.write_all(msg.crash_press_enter.as_bytes());
+            let _ = stderr.write_all(b"\r\n");
+            let _ = stderr.flush();
+            let mut s = String::new();
+            let _ = std::io::stdin().read_line(&mut s);
+        } else {
+            let _ = stderr.flush();
+        }
     }));
 
     let mut args = args::parse_cli(prescan_language());
+    PANIC_JSON_MODE.store(args.json, std::sync::atomic::Ordering::Relaxed);
     let has_vt = tui::backend::detect_vt();
     set_has_vt(has_vt);
     let no_color = std::env::var_os("NO_COLOR").is_some();
@@ -1071,6 +1099,18 @@ mod tests {
         assert_eq!(
             sel,
             TestSelection { dns: true, domains: true, tcp: true, ..Default::default() }
+        );
+    }
+
+    /// Panic payloads can carry peer-controlled strings; the panic hook must
+    /// strip terminal escapes and control bytes while keeping multiline panic
+    /// locations readable.
+    #[test]
+    fn test_sanitize_panic_text_strips_escapes_and_keeps_lines() {
+        let raw = "panicked at src/foo.rs:1:1:\r\nmsg \x1b]0;PWNED\x07\x1b[2J\x08ok";
+        assert_eq!(
+            sanitize_panic_text(raw),
+            "panicked at src/foo.rs:1:1:\nmsg ok"
         );
     }
 

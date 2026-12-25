@@ -209,20 +209,56 @@ fn split_url(url: &str) -> Option<(String, String)> {
     Some((host, path))
 }
 
-async fn tls_get(host: &str, path: &str, user_agent: &str) -> Option<(impl Body<Data = Bytes, Error = hyper::Error> + Unpin + use<>, impl FnOnce() + Send + use<>)> {
-    let addr = resolve_host(host, 443, Duration::from_secs(10)).await.ok()?.into_iter().next()?;
-    // Every network step below carries the same 8 s cap run_upload uses. A silently dropped
-    // ClientHello — exactly the DPI signature this probe exists to measure — never completes
-    // the handshake, and neither rustls nor tokio_rustls arms a handshake timer, so an
-    // unbounded await here would freeze run_download, run_telegram_full and the whole run
-    // (runner.rs has no outer cap on this). Timeout maps to None = the existing blocked verdict.
-    let tcp = timeout(Duration::from_secs_f64(8.0), crate::net::bind::tcp_connect(&addr)).await.ok()?.ok()?;
+/// Remaining time until `deadline`, clamped to `cap`. Returns `None` once the
+/// deadline has elapsed so sequential steps cannot overrun `telegram_total_timeout`.
+fn remaining_timeout(deadline: Instant, cap: Duration) -> Option<Duration> {
+    let rem = deadline.checked_duration_since(Instant::now())?;
+    if rem.is_zero() {
+        return None;
+    }
+    Some(rem.min(cap))
+}
+
+async fn tls_get(
+    host: &str,
+    path: &str,
+    user_agent: &str,
+    deadline: Instant,
+) -> Option<(impl Body<Data = Bytes, Error = hyper::Error> + Unpin + use<>, impl FnOnce() + Send + use<>)> {
+    let dns_timeout = remaining_timeout(deadline, Duration::from_secs(10))?;
+    let addr = timeout(dns_timeout, resolve_host(host, 443, dns_timeout))
+        .await
+        .ok()?
+        .ok()?
+        .into_iter()
+        .next()?;
+    // Every network step below is bounded by both its 8 s per-step cap and the
+    // remaining `telegram_total_timeout` deadline. A silently dropped ClientHello —
+    // exactly the DPI signature this probe exists to measure — never completes the
+    // handshake, and neither rustls nor tokio_rustls arms a handshake timer, so an
+    // unbounded await here would freeze run_download, run_telegram_full and the whole
+    // run (runner.rs has no outer cap on this). Timeout maps to None = the existing
+    // blocked verdict.
+    let step_cap = Duration::from_secs(8);
+    let tcp = timeout(remaining_timeout(deadline, step_cap)?, crate::net::bind::tcp_connect(&addr))
+        .await
+        .ok()?
+        .ok()?;
     set_no_delay(&tcp);
     let connector = TlsConnector::from(create_tls_config(&TlsProfile::default()));
     let server_name = ServerName::try_from(host.to_string()).ok()?;
-    let tls = timeout(Duration::from_secs_f64(8.0), connector.connect(server_name, tcp)).await.ok()?.ok()?;
+    let tls = timeout(remaining_timeout(deadline, step_cap)?, connector.connect(server_name, tcp))
+        .await
+        .ok()?
+        .ok()?;
     let io = TokioIo::new(tls);
-    let (mut sender, conn) = timeout(Duration::from_secs_f64(8.0), hyper::client::conn::http1::handshake(io)).await.ok()?.ok()?;
+    let (mut sender, conn) = timeout(
+        remaining_timeout(deadline, step_cap)?,
+        hyper::client::conn::http1::handshake(io),
+    )
+    .await
+    .ok()?
+    .ok()?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -233,7 +269,10 @@ async fn tls_get(host: &str, path: &str, user_agent: &str) -> Option<(impl Body<
         .header(USER_AGENT, user_agent)
         .body(http_body_util::Empty::<Bytes>::new())
         .ok()?;
-    let resp = timeout(Duration::from_secs_f64(8.0), sender.send_request(req)).await.ok()?.ok()?;
+    let resp = timeout(remaining_timeout(deadline, step_cap)?, sender.send_request(req))
+        .await
+        .ok()?
+        .ok()?;
     let body = resp.into_body();
     // Keep the connection task alive via the body itself
     let noop = || {};
@@ -256,7 +295,8 @@ pub async fn run_download(cfg: &AppConfig) -> TransferStats {
     };
 
     let t_start = Instant::now();
-    let Some((mut body, _keep)) = tls_get(&host, &path, &cfg.user_agent).await else {
+    let deadline = t_start + Duration::from_secs_f64(total_timeout.max(0.0));
+    let Some((mut body, _keep)) = tls_get(&host, &path, &cfg.user_agent, deadline).await else {
         return TransferStats { status: TransferStatus::Blocked, ..Default::default() };
     };
 
@@ -297,14 +337,7 @@ pub async fn run_download(cfg: &AppConfig) -> TransferStats {
                     last_active_sec = sec;
                 }
             }
-            Wake::Frame(Some(Err(_))) if total > 0 && last_data.elapsed().as_secs_f64() >= stall_timeout => {
-                break;
-            }
-            Wake::Frame(Some(Err(_))) => break,
-            Wake::Frame(None) if total > 0 && last_data.elapsed().as_secs_f64() >= stall_timeout => {
-                break;
-            }
-            Wake::Frame(None) => break,
+            Wake::Frame(Some(Err(_)) | None) => break,
             Wake::Tick => {}
         }
         if Instant::now() >= tick_deadline {
@@ -448,6 +481,7 @@ pub async fn run_upload(cfg: &AppConfig) -> TransferStats {
     tokio::pin!(post_fut);
 
     let mut prev: u64 = 0;
+    let mut prev_tick = Instant::now();
     let mut peak: f64 = 0.0;
     let mut last_data = Instant::now();
     let mut last_nonzero_sec: u64 = 0;
@@ -488,19 +522,28 @@ pub async fn run_upload(cfg: &AppConfig) -> TransferStats {
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
+        let now = Instant::now();
+        let dt = now.duration_since(prev_tick).as_secs_f64().max(0.001);
+        prev_tick = now;
         let cur = sent.load(Ordering::Relaxed) as u64;
         let delta = cur.saturating_sub(prev);
         if delta > 0 {
-            last_data = Instant::now();
+            last_data = now;
             last_nonzero_sec = t0.elapsed().as_secs();
         }
-        let cur_bps = delta as f64 / 0.5;
+        let cur_bps = delta as f64 / dt;
         peak = peak.max(cur_bps);
         prev = cur;
         if cur >= total_size {
             // Wait briefly for the server response
-            if tokio::time::timeout(Duration::from_secs(5), &mut post_fut).await.is_ok() {
-                post_done = true;
+            match tokio::time::timeout(Duration::from_secs(5), &mut post_fut).await {
+                Ok(Ok(_)) => {
+                    post_done = true;
+                }
+                Ok(Err(_)) => {
+                    post_err = true;
+                }
+                Err(_) => {}
             }
             break;
         }
@@ -509,18 +552,15 @@ pub async fn run_upload(cfg: &AppConfig) -> TransferStats {
     stop.store(true, Ordering::Relaxed);
     let duration = t0.elapsed().as_secs_f64().max(0.001);
     let sent_total = sent.load(Ordering::Relaxed) as u64;
-    let fully = total_size > 0 && sent_total as f64 >= total_size as f64 * 0.98;
     let avg = sent_total as f64 / duration;
 
-    let status = if sent_total == 0 {
-        TransferStatus::Blocked
-    } else if fully && (post_done || !post_err) {
-        TransferStatus::Ok
-    } else if last_data.elapsed().as_secs_f64() >= stall_timeout || post_err {
-        TransferStatus::Stalled
-    } else {
-        TransferStatus::Slow
-    };
+    let status = classify_upload(
+        sent_total,
+        total_size,
+        post_done,
+        post_err,
+        last_data.elapsed().as_secs_f64() >= stall_timeout,
+    );
 
     TransferStats {
         status,
@@ -529,6 +569,25 @@ pub async fn run_upload(cfg: &AppConfig) -> TransferStats {
         bytes_total: sent_total,
         duration,
         drop_at_sec: if status.is_stalled() { Some(last_nonzero_sec) } else { None },
+    }
+}
+
+fn classify_upload(
+    sent_total: u64,
+    total_size: u64,
+    post_done: bool,
+    post_err: bool,
+    stalled: bool,
+) -> TransferStatus {
+    let fully = total_size > 0 && sent_total as f64 >= total_size as f64 * 0.98;
+    if sent_total == 0 {
+        TransferStatus::Blocked
+    } else if fully && (post_done || !post_err) {
+        TransferStatus::Ok
+    } else if stalled || post_err {
+        TransferStatus::Stalled
+    } else {
+        TransferStatus::Slow
     }
 }
 
@@ -704,5 +763,30 @@ mod tests {
                 "{dl:?}/{ul:?} with {dc} of 5 DCs"
             );
         }
+    }
+
+    /// A POST that completed with a transport error (`Ok(Err(_))`) after sending
+    /// all bytes must classify as `Stalled`, never `Ok`: the prior `.is_ok()`
+    /// check collapsed `Ok(Err(_))` into `post_done = true`.
+    #[test]
+    fn test_classify_upload_post_error_is_stalled_not_ok() {
+        assert_eq!(classify_upload(1000, 1000, false, true, false), TransferStatus::Stalled);
+        assert_eq!(classify_upload(1000, 1000, true, false, false), TransferStatus::Ok);
+        assert_eq!(classify_upload(1000, 1000, false, false, false), TransferStatus::Ok);
+        assert_eq!(classify_upload(0, 1000, false, true, false), TransferStatus::Blocked);
+        assert_eq!(classify_upload(500, 1000, false, false, false), TransferStatus::Slow);
+    }
+
+    /// `tls_get` must respect the caller's remaining `telegram_total_timeout`
+    /// deadline instead of running up to four sequential 8 s + 10 s waits.
+    #[tokio::test]
+    async fn test_tls_get_respects_expired_deadline() {
+        let expired = Instant::now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(remaining_timeout(expired, Duration::from_secs(8)).is_none());
+        let future = Instant::now() + Duration::from_secs(20);
+        let capped = remaining_timeout(future, Duration::from_secs(8)).expect("time remains");
+        assert!(capped <= Duration::from_secs(8));
+        assert!(tls_get("example.com", "/", "test-agent", expired).await.is_none());
     }
 }

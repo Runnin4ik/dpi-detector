@@ -238,50 +238,71 @@ mod platform {
     pub(super) fn interfaces() -> Vec<Interface> {
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let flags = flags | GAA_FLAG_INCLUDE_PREFIX;
+        // MSDN recommends retrying ERROR_BUFFER_OVERFLOW up to three times:
+        // another adapter can appear between the sizing call and the read.
+        const MAX_ATTEMPTS: usize = 3;
+        let elem_size = std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>();
         let mut size: u32 = 16 * 1024;
-        let mut buf: Vec<u8> = vec![0; size as usize];
-        // SAFETY: `buf` is `size` bytes and `GetAdaptersAddresses` writes no more
-        // than it reports; the second call after ERROR_BUFFER_OVERFLOW gets the
-        // size the first one asked for.
-        let mut ret = unsafe {
-            GetAdaptersAddresses(
-                AF_UNSPEC as u32,
-                flags,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        if ret == ERROR_BUFFER_OVERFLOW {
-            buf = vec![0; size as usize];
+        let mut buf: Vec<std::mem::MaybeUninit<IP_ADAPTER_ADDRESSES_LH>> = Vec::new();
+        let mut ret = ERROR_BUFFER_OVERFLOW;
+        let mut written = 0u32;
+        for _ in 0..MAX_ATTEMPTS {
+            let count = (size as usize).div_ceil(elem_size).max(1);
+            buf.clear();
+            buf.resize_with(count, std::mem::MaybeUninit::zeroed);
+            let mut buf_len = size;
+            // SAFETY: `buf` is aligned for `IP_ADAPTER_ADDRESSES_LH` and holds
+            // at least `buf_len` bytes (`count * elem_size >= buf_len`);
+            // `GetAdaptersAddresses` writes at most `buf_len` bytes on success
+            // or stores the needed byte count in `buf_len` on overflow.
             ret = unsafe {
                 GetAdaptersAddresses(
                     AF_UNSPEC as u32,
                     flags,
                     std::ptr::null_mut(),
                     buf.as_mut_ptr().cast(),
-                    &mut size,
+                    &mut buf_len,
                 )
             };
+            if ret != ERROR_BUFFER_OVERFLOW {
+                written = buf_len;
+                break;
+            }
+            if buf_len == 0 {
+                return Vec::new();
+            }
+            size = buf_len;
         }
-        if ret != NO_ERROR {
+        if ret != NO_ERROR || written == 0 {
             return Vec::new();
         }
 
         // `IF_OPER_STATUS` from `windows-sys` is `i32`, and `IfOperStatusUp` is 1.
         const IF_OPER_STATUS_UP: i32 = 1;
         let mut out = Vec::new();
-        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast();
         while !cur.is_null() {
-            // SAFETY: `cur` walks the list the call wrote into `buf`.
+            // SAFETY: `cur` is aligned for `IP_ADAPTER_ADDRESSES_LH` and walks
+            // the list `GetAdaptersAddresses` wrote into `buf`.
             let adapter = unsafe { &*cur };
-            // SAFETY: `FriendlyName` is a NUL-terminated wide string owned by `buf`.
-            let name = unsafe {
-                let mut len = 0usize;
-                while *adapter.FriendlyName.add(len) != 0 {
-                    len += 1;
+            let name = if !adapter.FriendlyName.is_null() {
+                // SAFETY: `FriendlyName` is non-null and points to a
+                // NUL-terminated wide string owned by `buf`.
+                unsafe {
+                    let mut len = 0usize;
+                    while *adapter.FriendlyName.add(len) != 0 {
+                        len += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(adapter.FriendlyName, len))
                 }
-                String::from_utf16_lossy(std::slice::from_raw_parts(adapter.FriendlyName, len))
+            } else if !adapter.AdapterName.is_null() {
+                // SAFETY: `AdapterName` is non-null and points to a
+                // NUL-terminated byte string owned by `buf`.
+                unsafe { std::ffi::CStr::from_ptr(adapter.AdapterName.cast()) }
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::new()
             };
             let mut iface = Interface {
                 name,
@@ -421,18 +442,39 @@ fn device_bindable(_name: &str) -> bool {
     false
 }
 
+/// Validates and NUL-terminates a Linux interface name for `SO_BINDTODEVICE`.
+/// Linux caps interface names at `IFNAMSIZ - 1` bytes plus the trailing NUL.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn device_name_cstr(name: &str, ifnamsiz: usize) -> std::io::Result<std::ffi::CString> {
+    if name.len() >= ifnamsiz {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "interface name exceeds IFNAMSIZ",
+        ));
+    }
+    std::ffi::CString::new(name).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "interface name contains interior NUL",
+        )
+    })
+}
+
 /// Binds a socket to a device — the one syscall `SO_BINDTODEVICE` is.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn setsockopt_device(fd: std::os::fd::RawFd, name: &str) -> std::io::Result<()> {
-    // SAFETY: `fd` is a socket this process owns and `name` is a string of
-    // `name.len() + 1` bytes whose last byte is a NUL the call only reads.
+    let cstr = device_name_cstr(name, libc::IFNAMSIZ)?;
+    let bytes = cstr.as_bytes_with_nul();
+    // SAFETY: `fd` is a socket this process owns, `bytes` is a NUL-terminated
+    // buffer of `bytes.len() <= libc::IFNAMSIZ` bytes that lives for the call,
+    // and `setsockopt` only reads from it for the length given.
     let ret = unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_BINDTODEVICE,
-            name.as_ptr().cast(),
-            name.len() as libc::socklen_t + 1,
+            bytes.as_ptr().cast(),
+            bytes.len() as libc::socklen_t,
         )
     };
     if ret == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
@@ -614,5 +656,31 @@ mod tests {
         set_target(None);
         assert!(local_for(&v6).is_none(), "clearing the target puts the sockets back");
         assert!(!bind_device(&socket), "no choice means no device to name");
+    }
+
+    /// `SO_BINDTODEVICE` takes a NUL-terminated interface name of at most
+    /// `IFNAMSIZ` bytes including the terminator. Passing `&str` directly read
+    /// past the slice; interior NULs and names at or above `IFNAMSIZ` must be
+    /// rejected with `InvalidInput` before the syscall is reached.
+    #[test]
+    fn device_name_cstr_rejects_interior_nul_and_oversized_names() {
+        const IFNAMSIZ: usize = 16;
+
+        let ok = device_name_cstr("eth0", IFNAMSIZ).expect("valid interface name");
+        assert_eq!(ok.as_bytes_with_nul(), b"eth0\0");
+
+        let max_name = "a".repeat(IFNAMSIZ - 1);
+        let at_limit = device_name_cstr(&max_name, IFNAMSIZ)
+            .expect("IFNAMSIZ - 1 bytes plus NUL fits inside IFNAMSIZ");
+        assert_eq!(at_limit.as_bytes_with_nul().len(), IFNAMSIZ);
+
+        let too_long = "a".repeat(IFNAMSIZ);
+        let err = device_name_cstr(&too_long, IFNAMSIZ)
+            .expect_err("IFNAMSIZ bytes leaves no room for the trailing NUL");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let err = device_name_cstr("eth\x000", IFNAMSIZ)
+            .expect_err("an interior NUL cannot form a valid C string");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

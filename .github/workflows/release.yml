@@ -193,7 +193,7 @@ jobs:
             # a date — `-Z build-std` is a nightly feature, and a floating
             # toolchain means this row can break without a commit behind it. Move
             # the pin deliberately, and check the three build-std rows together.
-            cargo_args: "+nightly-2026-09-17 -Z build-std=std,panic_abort"
+            cargo_args: "+nightly-2026-12-25 -Z build-std=std,panic_abort"
           # 2. Ubuntu / Linux x86_64 (100% static musl)
           - os: ubuntu-26.04
             target: x86_64-unknown-linux-musl
@@ -235,7 +235,7 @@ jobs:
             # so this row names the toolchain on the command line instead of
             # using the pinned one.
             use_nightly: true
-            cross_args: "+nightly-2026-09-17"
+            cross_args: "+nightly-2026-12-25"
             # `-L` names the alias step's directory as the cross container sees
             # it (the host's `target/` is the container's `/target/`).
             rustflags: "-C target-feature=+crt-static -C link-self-contained=no -L /target/static-unwind-mipsel-unknown-linux-musl"
@@ -249,7 +249,7 @@ jobs:
             qemu: mips
             profile: release-router
             use_nightly: true
-            cross_args: "+nightly-2026-09-17"
+            cross_args: "+nightly-2026-12-25"
             rustflags: "-C target-feature=+crt-static -C link-self-contained=no -L /target/static-unwind-mips-unknown-linux-musl"
           # 7. macOS Intel. `macos-26-intel` is the x64 image, and building here
           # rather than on the arm64 one is a deliberate trade: measured, the
@@ -305,13 +305,15 @@ jobs:
 
       # Three rows cannot use the pin: win7 and the two MIPS targets build std
       # from source with `-Z build-std`, which is nightly-only. They name the
-      # toolchain on the command line instead — `cargo +nightly-2026-09-17 …` and
-      # `cross +nightly-2026-09-17 …` — and `+toolchain` overrides the pinned
+      # toolchain on the command line instead — `cargo +nightly-2026-12-25 …` and
+      # `cross +nightly-2026-12-25 …` — and `+toolchain` overrides the pinned
       # file. The date is in four places (here and the three rows): a floating
-      # nightly could break them without a commit behind it.
+      # nightly could break them without a commit behind it. `Cross.toml` pins
+      # glibc >= 2.31 `main` digests so this nightly's host `std` runs cleanly
+      # inside the cross containers.
       - name: Install nightly for the build-std rows
         if: matrix.use_nightly
-        run: rustup toolchain install nightly-2026-09-17 --profile minimal --component rust-src
+        run: rustup toolchain install nightly-2026-12-25 --profile minimal --component rust-src
       - name: Install musl-tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
@@ -343,9 +345,12 @@ jobs:
       - name: Alias the MIPS unwinder under the name rustc asks for
         if: matrix.target == 'mipsel-unknown-linux-musl' || matrix.target == 'mips-unknown-linux-musl'
         run: |
+          set -eu
+          _img=$(awk -v t="[target.${{ matrix.target }}]" '$0==t{f=1;next} /^\[/{f=0} f && /^image[[:space:]]*=/{sub(/^[^"]*"/,""); sub(/".*$/,""); print; exit}' Cross.toml)
+          test -n "$_img"
           mkdir -p "target/static-unwind-${{ matrix.target }}"
-          docker run --rm -v "$PWD/target/static-unwind-${{ matrix.target }}:/out" "ghcr.io/cross-rs/${{ matrix.target }}:${CROSS_VERSION}" \
-            sh -c 'for cc in /usr/local/bin/*muslsf-gcc; do cp "$(dirname "$($cc -print-libgcc-file-name)")/libgcc_eh.a" /out/libunwind.a; done'
+          docker run --rm -v "$PWD/target/static-unwind-${{ matrix.target }}:/out" "$_img" \
+            sh -c 'set -eu; for cc in /usr/local/bin/*muslsf-gcc; do cp "$(dirname "$($cc -print-libgcc-file-name)")/libgcc_eh.a" /out/libunwind.a; done; test -f /out/libunwind.a'
           ls -l "target/static-unwind-${{ matrix.target }}/"
 
       # Two build steps, one per driver. What differs per target — the RUSTFLAGS

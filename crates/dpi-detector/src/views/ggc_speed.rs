@@ -10,7 +10,7 @@
 use comfy_table::{Cell, ContentArrangement, Table};
 use dpi_core::probe::ggc_speed::{MediaSource, ScanReport, SpeedAttempt, SpeedNode, SpeedTarget};
 
-use crate::i18n::{detail_text, fmt_speed, format_bidi, Messages};
+use crate::i18n::{detail_text, fmt_speed, format_bidi, sanitize_peer_text, Messages};
 use crate::tui::widgets::{cell_color, status_color, table_preset};
 
 /// Test 8's table, with the signed URL's node named above it: the host is the
@@ -44,18 +44,20 @@ pub(crate) fn render_ggc_speed(
             SpeedNode::Scanned => msg.ggc_node_scan,
             SpeedNode::Named => msg.ggc_node_named,
         };
-        // The rate the test measures is bytes per second; the tool's formatter
-        // speaks bits, and one conversion here keeps every speed in the report
-        // on one scale.
-        let rate = match attempt.mb_per_sec() {
-            Some(mb) => fmt_speed(mb * 8.0 * 1_000_000.0, msg.lang),
-            None => dash.to_string(),
+        // `fmt_speed` expects bytes per second (the same unit Telegram's leg
+        // speeds pass to it), so compute bytes/sec directly from the arrived
+        // bytes and elapsed milliseconds; nothing arrived prints the dash.
+        let rate = if attempt.bytes > 0 && attempt.ms > 0 {
+            let bytes_per_sec = attempt.bytes as f64 / (attempt.ms as f64 / 1_000.0);
+            fmt_speed(bytes_per_sec, msg.lang)
+        } else {
+            dash.to_string()
         };
         let detail = {
             let mut text = detail_text(&attempt.detail, msg.lang);
             if let Some(host) = &attempt.location_host {
                 text.push_str(" → ");
-                text.push_str(host);
+                text.push_str(&sanitize_peer_text(host));
             }
             // The name an address was found under is the row's other half: the
             // walk and the mapping find addresses, and a sibling name is the
@@ -64,7 +66,7 @@ pub(crate) fn render_ggc_speed(
                 if !text.is_empty() {
                     text.push_str(", ");
                 }
-                text.push_str(name);
+                text.push_str(&sanitize_peer_text(name));
             }
             text
         };
@@ -80,7 +82,7 @@ pub(crate) fn render_ggc_speed(
     let mut out = String::new();
     out.push_str(&format!(
         "{}\n",
-        msg.ggc_speed_title.replacen("{}", &source.host, 1)
+        msg.ggc_speed_title.replacen("{}", &sanitize_peer_text(&source.host), 1)
     ));
     out.push_str(&format!("itag {}\n", source.itag));
     // The walk's own facts come before the table: the range and how much of it
@@ -148,5 +150,109 @@ mod tests {
         let summary = out.find("192.0.2.0/24").expect("the range is printed");
         let table = out.find('┌').expect("the table is drawn");
         assert!(summary < table, "the walk's range must precede the table:\n{out}");
+    }
+
+    /// `fmt_speed` takes bytes per second, not bits per second. The failure
+    /// this pins: multiplying `mb_per_sec()` by `8.0 * 1_000_000.0` overstated
+    /// every measured rate by 8x (rendering 1 MiB/s as 8.00 MB/s).
+    #[test]
+    fn test_rate_is_formatted_from_bytes_per_second() {
+        let msg = get_messages(Language::En);
+        let source = MediaSource {
+            host: "r1.example.googlevideo.com".to_string(),
+            path_and_query: "/videoplayback?id=1".to_string(),
+            itag: 313,
+            content_length: Some(1_048_576),
+        };
+        let rows = vec![
+            (
+                SpeedTarget {
+                    host: source.host.clone(),
+                    address: Some("192.0.2.10".parse().expect("an IPv4 address")),
+                    node: SpeedNode::UrlNode,
+                    name: None,
+                },
+                SpeedAttempt {
+                    status: DpiStatus::Ok,
+                    detail: Detail::None,
+                    bytes: 1_048_576,
+                    ttfb_ms: Some(10),
+                    ms: 1_000,
+                    location_host: None,
+                },
+            ),
+            (
+                SpeedTarget {
+                    host: source.host.clone(),
+                    address: Some("192.0.2.11".parse().expect("an IPv4 address")),
+                    node: SpeedNode::MappedCluster,
+                    name: None,
+                },
+                SpeedAttempt {
+                    status: DpiStatus::Ok,
+                    detail: Detail::None,
+                    bytes: 512 * 1024,
+                    ttfb_ms: Some(10),
+                    ms: 1_000,
+                    location_host: None,
+                },
+            ),
+            (
+                SpeedTarget {
+                    host: source.host.clone(),
+                    address: Some("192.0.2.12".parse().expect("an IPv4 address")),
+                    node: SpeedNode::Scanned,
+                    name: None,
+                },
+                SpeedAttempt {
+                    status: DpiStatus::Timeout,
+                    detail: Detail::TimeoutConn,
+                    bytes: 0,
+                    ttfb_ms: None,
+                    ms: 0,
+                    location_host: None,
+                },
+            ),
+        ];
+        let out = render_ggc_speed(&source, &rows, None, &msg);
+        assert!(out.contains("1.00 MB/s"), "1 MiB in 1 s must render as 1.00 MB/s:\n{out}");
+        assert!(!out.contains("8.00 MB/s"), "must not multiply bytes/sec by 8:\n{out}");
+        assert!(out.contains("512.0 KB/s"), "512 KiB in 1 s must render as 512.0 KB/s:\n{out}");
+    }
+
+    /// Peer-controlled strings (`source.host`, `attempt.location_host`,
+    /// `target.name`) must not carry terminal escape sequences into the report.
+    #[test]
+    fn test_peer_strings_are_sanitized() {
+        let msg = get_messages(Language::En);
+        let source = MediaSource {
+            host: "src\x1b]0;PWNED\x07.example".to_string(),
+            path_and_query: "/videoplayback?id=1".to_string(),
+            itag: 313,
+            content_length: Some(1_048_576),
+        };
+        let rows = vec![(
+            SpeedTarget {
+                host: source.host.clone(),
+                address: Some("192.0.2.20".parse().expect("an IPv4 address")),
+                node: SpeedNode::Named,
+                name: Some("rr1\x1b[2J.example".to_string()),
+            },
+            SpeedAttempt {
+                status: DpiStatus::Ok,
+                detail: Detail::None,
+                bytes: 1_048_576,
+                ttfb_ms: Some(10),
+                ms: 1_000,
+                location_host: Some("redir\x1b[?25l.example".to_string()),
+            },
+        )];
+        let out = render_ggc_speed(&source, &rows, None, &msg);
+        assert!(out.contains("src.example"), "{out}");
+        assert!(out.contains("rr1.example"), "{out}");
+        assert!(out.contains("redir.example"), "{out}");
+        assert!(!out.contains("PWNED"), "OSC payload must be stripped:\n{out}");
+        assert!(!out.contains("\x1b[2J"), "CSI erase must be stripped:\n{out}");
+        assert!(!out.contains("\x1b[?25l"), "cursor-hide CSI must be stripped:\n{out}");
     }
 }

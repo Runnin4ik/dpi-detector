@@ -49,9 +49,11 @@ a runner for the six-hour default.
    `cross` in a container. Every row names its profile explicitly: `--profile
    release-router` for the three 32-bit router rows (`armv7`, `mipsel`, `mips`) and
    `--profile release` for the rest — no row builds `--release`. Three rows build on
-   `nightly-2026-09-17` with `-Z build-std` (win7 and both MIPS — the flag is
-   nightly-only; `+toolchain` overrides `rust-toolchain.toml`, so the rest of the
-   matrix stays on 1.101.0). That date lives in four places — the win7 row's
+   `nightly-2026-12-25` with `-Z build-std` (win7 and both MIPS — the flag is
+   nightly-only, and `Cross.toml` pins glibc ≥ 2.31 `main` digests for all cross
+   containers so Rust 1.101+ and this nightly run inside them; `+toolchain`
+   overrides `rust-toolchain.toml`, so the rest of the matrix stays on 1.101.0). That
+   date lives in four places — the win7 row's
    `cargo_args`, both MIPS rows' `cross_args`, and the
    `rustup toolchain install` step — move them together. Every built binary is
    smoke-tested by running it (`--version` and `--legend`); foreign architectures run

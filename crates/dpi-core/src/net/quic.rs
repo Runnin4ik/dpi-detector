@@ -241,14 +241,16 @@ fn unprotect_header(
 
 /// `DecodePacketNumber` of RFC 9000 §A.3.
 fn decode_packet_number(largest_pn: u64, truncated: u64, pn_len: usize) -> u64 {
-    let expected = largest_pn.wrapping_add(1);
+    let expected = largest_pn.saturating_add(1);
     let window = 1u64 << (pn_len * 8);
     let half = window / 2;
     let candidate = (expected & !(window - 1)) | truncated;
-    if candidate + half <= expected {
+    if expected.checked_sub(half).is_some_and(|lo| candidate <= lo)
+        && candidate < (1u64 << 62) - window
+    {
         candidate + window
-    } else if candidate > expected + half {
-        candidate.wrapping_sub(window)
+    } else if candidate > expected.saturating_add(half) && candidate >= window {
+        candidate - window
     } else {
         candidate
     }
@@ -543,15 +545,17 @@ pub fn open_datagram(
         // Initial
         0 => {
             let (token_len, after_token_len) = read_varint(datagram, at)?;
+            let token_len = usize::try_from(token_len).map_err(|_| QuicError::Varint)?;
             let after_token = after_token_len
-                .checked_add(token_len as usize)
+                .checked_add(token_len)
                 .ok_or(QuicError::Varint)?;
             let (length, pn_offset) = read_varint(datagram, after_token)?;
-            let length = length as usize;
-            if length < TAG_LEN + 1 || pn_offset + length > datagram.len() {
-                return Err(QuicError::Short { len: datagram.len(), wanted: pn_offset + length });
+            let length = usize::try_from(length).map_err(|_| QuicError::Varint)?;
+            let packet_end = pn_offset.checked_add(length).ok_or(QuicError::Varint)?;
+            if length < TAG_LEN + 1 || packet_end > datagram.len() {
+                return Err(QuicError::Short { len: datagram.len(), wanted: packet_end });
             }
-            let mut packet = datagram[..pn_offset + length].to_vec();
+            let mut packet = datagram[..packet_end].to_vec();
             let (packet_number, pn_len) = unprotect_header(&keys.server, &mut packet, pn_offset, largest_pn)?;
             let aad_end = pn_offset + pn_len;
             let aad = packet[..aad_end].to_vec();
@@ -626,7 +630,7 @@ impl CryptoStream {
     /// dropped whole.
     pub fn push(&mut self, offset: u64, data: &[u8]) {
         if data.is_empty()
-            || self.held + data.len() > CRYPTO_CAP
+            || data.len() > CRYPTO_CAP.saturating_sub(self.held)
             || self.chunks.len() >= CRYPTO_CHUNKS
         {
             return;
@@ -719,7 +723,8 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, QuicError> {
             0x06 => {
                 let (offset, next) = read_varint(payload, at)?;
                 let (len, next) = read_varint(payload, next)?;
-                let end = next.checked_add(len as usize).ok_or(QuicError::Varint)?;
+                let len = usize::try_from(len).map_err(|_| QuicError::Varint)?;
+                let end = next.checked_add(len).ok_or(QuicError::Varint)?;
                 if end > payload.len() {
                     return Err(QuicError::Short { len: payload.len(), wanted: end });
                 }
@@ -729,7 +734,8 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, QuicError> {
             // NEW_TOKEN: a length and that many bytes.
             0x07 => {
                 let (len, next) = read_varint(payload, at)?;
-                at = next.checked_add(len as usize).ok_or(QuicError::Varint)?;
+                let len = usize::try_from(len).map_err(|_| QuicError::Varint)?;
+                at = next.checked_add(len).ok_or(QuicError::Varint)?;
                 if at > payload.len() {
                     return Err(QuicError::Short { len: payload.len(), wanted: at });
                 }
@@ -745,7 +751,8 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, QuicError> {
                 }
                 if frame_type & 0x02 != 0 {
                     let (len, after) = read_varint(payload, next)?;
-                    next = after.checked_add(len as usize).ok_or(QuicError::Varint)?;
+                    let len = usize::try_from(len).map_err(|_| QuicError::Varint)?;
+                    next = after.checked_add(len).ok_or(QuicError::Varint)?;
                 } else {
                     next = payload.len();
                 }
@@ -803,7 +810,8 @@ fn parse_frames(payload: &[u8]) -> Result<Vec<Frame>, QuicError> {
                     (None, next)
                 };
                 let (reason_len, next) = read_varint(payload, next)?;
-                let end = next.checked_add(reason_len as usize).ok_or(QuicError::Varint)?;
+                let reason_len = usize::try_from(reason_len).map_err(|_| QuicError::Varint)?;
+                let end = next.checked_add(reason_len).ok_or(QuicError::Varint)?;
                 if end > payload.len() {
                     return Err(QuicError::Short { len: payload.len(), wanted: end });
                 }
@@ -1257,5 +1265,83 @@ fce7f7b37ba1d1632e96677825ddf739\
     fn a_truncated_frame_ends_the_parse() {
         // A CRYPTO frame declaring 32 bytes with four present.
         assert!(matches!(parse_frames(&[0x06, 0x00, 0x20, 1, 2, 3, 4]), Err(QuicError::Short { .. })));
+    }
+
+    /// A 62-bit varint length exceeding `usize::MAX` (on 32-bit routers, `1 << 32`
+    /// used to truncate via `as usize` to 0) or overflowing `pn_offset + length`
+    /// must be rejected cleanly instead of panicking or truncating to a short slice.
+    #[test]
+    fn huge_or_overflowing_varint_lengths_are_rejected_without_panicking() {
+        let keys = InitialKeys::derive(&unhex(DCID)).expect("a key schedule");
+        let dcid = unhex(DCID);
+
+        for huge in [1u64 << 32, u64::from(u32::MAX), (1u64 << 62) - 1] {
+            // Initial header with a huge token_len.
+            let mut pkt = vec![0xc0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+            write_varint(&mut pkt, huge);
+            write_varint(&mut pkt, 20);
+            pkt.extend_from_slice(&[0u8; 20]);
+            assert!(
+                matches!(
+                    open_datagram(&keys, &dcid, &pkt, 0),
+                    Err(QuicError::Varint | QuicError::Short { .. })
+                ),
+                "token_len={huge:#x} must be rejected"
+            );
+
+            // Initial header with a huge packet length.
+            let mut pkt = vec![0xc0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+            write_varint(&mut pkt, huge);
+            pkt.extend_from_slice(&[0u8; 20]);
+            assert!(
+                matches!(
+                    open_datagram(&keys, &dcid, &pkt, 0),
+                    Err(QuicError::Varint | QuicError::Short { .. })
+                ),
+                "length={huge:#x} must be rejected"
+            );
+
+            // CRYPTO (0x06), NEW_TOKEN (0x07), STREAM+LEN (0x0a), CONNECTION_CLOSE (0x1c).
+            let mut crypto = vec![0x06, 0x00];
+            write_varint(&mut crypto, huge);
+            assert!(
+                matches!(parse_frames(&crypto), Err(QuicError::Varint | QuicError::Short { .. })),
+                "CRYPTO len={huge:#x} must be rejected"
+            );
+
+            let mut new_token = vec![0x07];
+            write_varint(&mut new_token, huge);
+            assert!(
+                matches!(parse_frames(&new_token), Err(QuicError::Varint | QuicError::Short { .. })),
+                "NEW_TOKEN len={huge:#x} must be rejected"
+            );
+
+            let mut stream = vec![0x0a, 0x00];
+            write_varint(&mut stream, huge);
+            assert!(
+                matches!(parse_frames(&stream), Err(QuicError::Varint | QuicError::Short { .. })),
+                "STREAM len={huge:#x} must be rejected"
+            );
+
+            let mut close = vec![0x1c, 0x00, 0x00];
+            write_varint(&mut close, huge);
+            assert!(
+                matches!(parse_frames(&close), Err(QuicError::Varint | QuicError::Short { .. })),
+                "CONNECTION_CLOSE reason_len={huge:#x} must be rejected"
+            );
+        }
+    }
+
+    /// Extreme packet numbers near `u64::MAX` or `0` must never overflow or
+    /// underflow in `decode_packet_number`, while wrap-forward and wrap-backward
+    /// cases keep exact RFC 9000 §A.3 semantics.
+    #[test]
+    fn decode_packet_number_handles_extremes_without_overflow() {
+        assert_eq!(decode_packet_number(0x00fe, 0x01, 1), 0x0101);
+        assert_eq!(decode_packet_number(0x0101, 0xfe, 1), 0x00fe);
+        assert_eq!(decode_packet_number(0, 0xfe, 1), 0x00fe);
+        assert_eq!(decode_packet_number(u64::MAX, 0xff, 1), u64::MAX);
+        assert_eq!(decode_packet_number(u64::MAX - 1, 0x00, 1), !0xffu64);
+        assert_eq!(decode_packet_number(u64::MAX - 10, 0x0000, 2), !0xffffu64);
     }
 }

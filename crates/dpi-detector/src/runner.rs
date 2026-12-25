@@ -19,7 +19,7 @@ use dpi_core::probe::tcp16::Tcp16Row;
 use dpi_core::probe::dns_avail::check_dns_availability;
 use dpi_core::dns::parse_socks_proxy;
 use dpi_core::dns::udp::probe_udp_dns;
-use crate::i18n::{legend_text, Language, Messages};
+use crate::i18n::{legend_text, sanitize_peer_text, Language, Messages};
 use dpi_core::net::fingerprint::{HelloVariant, TlsFingerprint};
 use dpi_core::net::netinfo::{detect_bypass_tools, fetch_public_ips, get_system_dns, is_tun_name};
 use dpi_core::probe::ggc_speed::{measure, mint, named_targets, scan_cluster, SpeedNode, SpeedTarget};
@@ -50,7 +50,7 @@ use crate::render::{
     render_whitelist, LiveProgress,
     NetFamilyInfo, NetInfoData, NetTtlb, Spinner, SummaryData,
 };
-use crate::{print_out, tcp16_detail, Emitter};
+use crate::{tcp16_detail, Emitter};
 
 /// The domains to probe: `-d` names first, then `--domains`/the configured file,
 /// then the embedded list, then the profile's own.
@@ -177,7 +177,16 @@ pub(crate) fn load_tcp16_targets(args: &CliArgs, cfg: &AppConfig) -> io::Result<
         // not say which file it was.
         let from_file = load_tcp16_targets_from_file(path)
             .map_err(|err| io::Error::new(err.kind(), format!("{path}: {err}")))?;
-        return Ok(if from_file.is_empty() { embedded_tcp16_targets() } else { from_file });
+        // A file that parses to zero targets is refused the same way an empty
+        // `--domains` file is: silently substituting the embedded list would
+        // fire at hosts the operator never asked for.
+        if from_file.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{path}: empty target list"),
+            ));
+        }
+        return Ok(from_file);
     }
     let from_file = load_tcp16_targets_from_file(resource_path(&cfg.tcp16_file)).unwrap_or_default();
     if !from_file.is_empty() {
@@ -589,17 +598,19 @@ impl BurstObserver for TraceObserver {
 
     fn host_probed(&self, fingerprint: TlsFingerprint, domain: &str, report: &BurstProfileReport) {
         let (index, total) = self.round.lock().map(|r| *r).unwrap_or((0, 0));
+        let safe_domain = sanitize_peer_text(domain);
         for (attempt, result) in report.attempts.iter().enumerate() {
+            let safe_detail = sanitize_peer_text(&result.detail.code());
             self.line(format!(
                 "{}  r{}/{} {:<8} {:<28} #{:<2} {:<12} {:<40} {:>5} ms",
                 utc_clock(),
                 index + 1,
                 total,
                 fingerprint.code(),
-                domain,
+                safe_domain,
                 attempt + 1,
                 result.status.as_str(),
-                result.detail.code(),
+                safe_detail,
                 result.ms,
             ));
         }
@@ -708,7 +719,7 @@ fn ggc_node_text(asn: Option<&str>, placed: GgcPlacement, name_local_ru: bool, m
     let Some(asn) = asn else {
         return if name_local_ru { msg.ggc_local_ru } else { msg.ggc_foreign_pop }.to_string();
     };
-    format!("{}, {}", placement_text(placed, msg), msg.ggc_as.replacen("{}", asn, 1))
+    format!("{}, {}", placement_text(placed, msg), msg.ggc_as.replacen("{}", &sanitize_peer_text(asn), 1))
 }
 
 /// The label of a placement read from an address.
@@ -823,7 +834,8 @@ pub(crate) async fn run_test_suite(
     if let Some(url) = cfg.effective_proxy()
         && let Err(e) = parse_socks_proxy(url)
     {
-        let notice = msg.invalid_proxy_err.replacen("{}", url, 1).replacen("{}", &e.to_string(), 1);
+        let masked = mask_proxy(url);
+        let notice = msg.invalid_proxy_err.replacen("{}", &masked, 1).replacen("{}", &e.to_string(), 1);
         emitter.emit(&notice);
         if args.json {
             eprint!("{}", notice);
@@ -842,6 +854,9 @@ pub(crate) async fn run_test_suite(
     // along with the public-IP race and shares its clock, and with only test 2
     // the redirector gets its own 5 s budget instead.
     let mut ggc: Option<GgcMapping>;
+    // Whether the redirector was already queried in this run, so test 8 reuses
+    // `ggc_host` instead of making a second mapping request.
+    let mut ggc_fetched = false;
     // The node test 2 adds for it, and the address measurement that places it.
     // Derived where the mapping lands rather than where it is used, so `--json`
     // can take the mapping itself without copying it out from under test 2.
@@ -907,6 +922,7 @@ pub(crate) async fn run_test_suite(
             fetch_ggc_mapping(Duration::from_secs(5)),
         );
         ggc = mapping;
+        ggc_fetched = true;
         ggc_host = ggc.as_ref().map(|m| candidate_ggc_host(&m.cluster_id));
         if let Some(s) = spinner {
             s.finish();
@@ -1076,7 +1092,7 @@ pub(crate) async fn run_test_suite(
             // against a node in Google's own network instead of standing alone.
             let control_clause = ggc_control.as_ref().map_or_else(String::new, |facts| {
                 msg.ggc_control
-                    .replacen("{}", &facts.host, 1)
+                    .replacen("{}", &sanitize_peer_text(&facts.host), 1)
                     .replacen(
                         "{}",
                         &ggc_node_text(
@@ -1092,7 +1108,7 @@ pub(crate) async fn run_test_suite(
                 Some(m) => format!(
                     "{}: {} ({}){}\n",
                     msg.ggc_label,
-                    m.cluster_id,
+                    sanitize_peer_text(&m.cluster_id),
                     ggc_node_text(
                         ggc_node_facts.as_ref().and_then(|f| f.asn.as_deref()),
                         node_placement(Some(m), ggc_node_facts.as_ref(), run_asn.as_deref()),
@@ -1122,6 +1138,7 @@ pub(crate) async fn run_test_suite(
         // still probes the node the redirector named, so the redirector is asked
         // on its own budget here.
         ggc = fetch_ggc_mapping(Duration::from_secs(5)).await;
+        ggc_fetched = true;
         ggc_host = ggc.as_ref().map(|m| candidate_ggc_host(&m.cluster_id));
     }
     // ── Test 1: DNS availability ──
@@ -1476,11 +1493,9 @@ pub(crate) async fn run_test_suite(
 
     // ── Test 8: the delivery node's throughput ──
     if tests.speed {
-        let gate = std::sync::Arc::new(Semaphore::new(concurrency.max(1)));
-        match mint(cfg, &gate).await {
+        match mint(cfg, &sem).await {
             Ok(source) => {
                 let mut targets = Vec::with_capacity(2);
-                let family = IpFamily::from_config(&cfg.ip_version);
                 if let Some(ip) = dpi_core::probe::domains::resolve_ip(&source.host, family).await {
                     targets.push(SpeedTarget {
                         host: source.host.clone(),
@@ -1492,20 +1507,26 @@ pub(crate) async fn run_test_suite(
                 // The cluster the redirector names is the second address of the
                 // same hostname: a node of another network answers 400, so only
                 // an address of this cluster can be measured under the URL's
-                // own SNI. The mapping has its own budget, the same 5 s the
-                // diagnostic line above it gets.
-                if let Some(mapping) = fetch_ggc_mapping(Duration::from_secs(5)).await {
-                    let node_host = candidate_ggc_host(&mapping.cluster_id);
-                    if let Some(ip) = dpi_core::probe::domains::resolve_ip(&node_host, family).await {
-                        let already = targets.first().and_then(|t| t.address) == Some(ip);
-                        if !already {
-                            targets.push(SpeedTarget {
-                                host: source.host.clone(),
-                                address: Some(ip),
-                                node: SpeedNode::MappedCluster,
-                                name: None,
-                            });
-                        }
+                // own SNI. Reuse the mapping if test 0 or test 2 already asked
+                // the redirector; otherwise ask on the same 5 s budget.
+                let mapped_host = if ggc_fetched {
+                    ggc_host.clone()
+                } else {
+                    fetch_ggc_mapping(Duration::from_secs(5))
+                        .await
+                        .map(|m| candidate_ggc_host(&m.cluster_id))
+                };
+                if let Some(node_host) = mapped_host
+                    && let Some(ip) = dpi_core::probe::domains::resolve_ip(&node_host, family).await
+                {
+                    let already = targets.first().and_then(|t| t.address) == Some(ip);
+                    if !already {
+                        targets.push(SpeedTarget {
+                            host: source.host.clone(),
+                            address: Some(ip),
+                            node: SpeedNode::MappedCluster,
+                            name: None,
+                        });
                     }
                 }
                 // The steering named one node; its siblings answer to the same
@@ -1531,14 +1552,14 @@ pub(crate) async fn run_test_suite(
                         .iter()
                         .filter_map(|target| target.address)
                         .collect();
-                    scan = scan_cluster(cfg, &source, base, cfg.ggc_scan_prefix, &skip, &gate).await;
+                    scan = scan_cluster(cfg, &source, base, cfg.ggc_scan_prefix, &skip, &sem).await;
                     if let Some(report) = &scan {
                         targets.extend(report.targets.iter().cloned());
                     }
                 }
                 let mut rows = Vec::with_capacity(targets.len());
                 for target in &targets {
-                    rows.push((target.clone(), measure(cfg, &source, target, &gate).await));
+                    rows.push((target.clone(), measure(cfg, &source, target, &sem).await));
                 }
                 if !args.json {
                     emitter.emit(&render_ggc_speed(&source, &rows, scan.as_ref(), msg));
@@ -1574,9 +1595,10 @@ pub(crate) async fn run_test_suite(
             Err(error) => {
                 // No URL means no measurement at all; the run says why and
                 // carries on, the same way a dead mapping endpoint does.
-                tracing::warn!("GGC speed: {error}");
+                let safe_error = sanitize_peer_text(&error.to_string());
+                tracing::warn!("GGC speed: {safe_error}");
                 if !args.json {
-                    emitter.emit(&format!("{}: {error}\n", msg.ggc_speed_unavailable));
+                    emitter.emit(&format!("{}: {safe_error}\n", msg.ggc_speed_unavailable));
                 }
             }
         }
@@ -1584,7 +1606,7 @@ pub(crate) async fn run_test_suite(
 
     // ── Test 7: legend ──
     if tests.legend && !args.json {
-        print_out(&legend_text(lang, msg));
+        emitter.emit(&legend_text(lang, msg));
     }
 
     // ── Summary ──
@@ -1614,17 +1636,23 @@ pub(crate) async fn run_test_suite(
             tls_fingerprint: TlsFingerprint::from_config(cfg).code().to_string(),
             results,
         };
-        let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
-        println!("{}", text);
-        if let Some(out_path) = &args.output {
-            // The document is already on stdout, so a failed save is a warning
-            // and not a fatal error — but it cannot be silent: `--json` is the
-            // mode nobody watches, and a script that asked for the file will
-            // assume it is there. Same message as the interactive export
-            // (`tui/screens/post_run.rs`), on stderr, so stdout stays
-            // byte-identical.
-            if let Err(err) = std::fs::write(out_path, &text) {
-                eprintln!("{}", msg.report_save_fail.replace("{}", &err.to_string()));
+        match serde_json::to_string_pretty(&payload) {
+            Ok(text) => {
+                println!("{}", text);
+                if let Some(out_path) = &args.output {
+                    // The document is already on stdout, so a failed save is a warning
+                    // and not a fatal error — but it cannot be silent: `--json` is the
+                    // mode nobody watches, and a script that asked for the file will
+                    // assume it is there. Same message as the interactive export
+                    // (`tui/screens/post_run.rs`), on stderr, so stdout stays
+                    // byte-identical.
+                    if let Err(err) = std::fs::write(out_path, &text) {
+                        eprintln!("{}", msg.report_save_fail.replace("{}", &err.to_string()));
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("JSON serialization error: {err}");
             }
         }
     }
@@ -1862,6 +1890,80 @@ mod tests {
         }
         // `--trace` records a run, it does not describe one: the screen still asks.
         assert!(!burst_axes_given(&CliArgs { trace: Some(String::new()), ..CliArgs::default() }));
+    }
+
+    /// An explicit `--tcp16` file that parses to zero targets must return `Err`
+    /// instead of silently falling back to the embedded targets and probing
+    /// hosts the operator never asked for.
+    #[test]
+    fn an_empty_explicit_tcp16_file_is_an_error() {
+        let cfg = AppConfig::default();
+        let path = std::env::temp_dir().join(format!(
+            "dpi-detector-empty-tcp16-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, "[]").unwrap();
+        let args = CliArgs {
+            tcp16: Some(path.to_string_lossy().into_owned()),
+            ..CliArgs::default()
+        };
+        let err = load_tcp16_targets(&args, &cfg).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(
+            err.to_string().contains("dpi-detector-empty-tcp16-"),
+            "the failed file is named: {err}"
+        );
+
+        let missing = CliArgs {
+            tcp16: Some("/no/such/tcp16.json".to_string()),
+            ..CliArgs::default()
+        };
+        let err = load_tcp16_targets(&missing, &cfg).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        assert!(err.to_string().contains("/no/such/tcp16.json"), "{err}");
+    }
+
+    /// `--trace` lines must strip `\r`, `\n`, and terminal escape sequences
+    /// from domain and peer-derived detail text so a peer cannot forge extra
+    /// trace lines or inject terminal escapes.
+    #[test]
+    fn trace_observer_sanitizes_domain_and_detail() {
+        use std::sync::Mutex;
+
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let observer = TraceObserver {
+            out: Mutex::new(TraceWriter::spawn(Box::new(SharedBuf(Arc::clone(&buf))))),
+            round: Mutex::new((0, 1)),
+        };
+        let report = BurstProfileReport {
+            fingerprint: TlsFingerprint::Rustls,
+            attempts: vec![dpi_core::probe::burst::BurstAttempt {
+                status: dpi_core::classify::DpiStatus::TlsErr,
+                detail: Detail::Other("bad\r\nforged\x1b]0;PWNED\x07line".to_string()),
+                ms: 42,
+            }],
+        };
+        observer.host_probed(TlsFingerprint::Rustls, "evil\r\n\x1b[2J.example", &report);
+        drop(observer);
+
+        let text = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+        assert_eq!(text.lines().count(), 1, "control newlines must not forge trace lines:\n{text:?}");
+        assert!(!text.contains('\r'), "CR must be stripped: {text:?}");
+        assert!(!text.contains('\x1b'), "ESC must be stripped: {text:?}");
+        assert!(!text.contains("PWNED"), "OSC payload must be stripped: {text:?}");
+        assert!(text.contains("evil.example"), "{text:?}");
     }
 }
 

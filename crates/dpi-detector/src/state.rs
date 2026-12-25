@@ -236,33 +236,83 @@ fn pick(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|dir| dir.join(FILE).is_file() || accepts_write(dir)).cloned()
 }
 
-/// The directory the file lives in, or `None` when no candidate is usable.
+/// The first candidate that already holds the file, without creating
+/// directories or writing probe files.
+fn find_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(|dir| dir.join(FILE))
+        .find(|file| file.is_file())
+}
+
+/// Reads the saved settings from the first existing candidate file.
+/// Strictly read-only: never creates directories or writes `.probe`.
+fn load_from(candidates: &[PathBuf]) -> SavedState {
+    let Some(file) = find_existing(candidates) else {
+        return SavedState::default();
+    };
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return SavedState::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// Atomically replaces `path` with `content` via a sibling temp file in the
+/// same directory, so an interrupted write never truncates the previous state.
+fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "state path has no parent")
+    })?;
+    let tmp = parent.join(format!(".{FILE}.{}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        let _ = file.sync_all();
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    // `file` is dropped and closed before rename, which Windows requires.
+    // On both Unix and Windows (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`),
+    // `std::fs::rename` replaces an existing destination atomically.
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// The directory the file lives in for writing, or `None` when no candidate is
+/// usable.
 fn dir() -> Option<PathBuf> {
     pick(&candidates())
 }
 
-/// Where the file is, or `None` when this build has nowhere to put it.
+/// Where the file is written, or `None` when this build has nowhere to put it.
 pub(crate) fn path() -> Option<PathBuf> {
     dir().map(|dir| dir.join(FILE))
 }
 
-/// Reads the saved settings. Anything unreadable, unparseable or absent is the
-/// empty state — the menu then opens on `config.yml`, which is where it started
+/// Reads the saved settings. Strictly read-only: never creates directories or
+/// writes `.probe`. Anything unreadable, unparseable or absent is the empty
+/// state — the menu then opens on `config.yml`, which is where it started
 /// before this file existed.
 pub(crate) fn load() -> SavedState {
-    let Some(path) = path() else { return SavedState::default() };
-    let Ok(text) = std::fs::read_to_string(&path) else { return SavedState::default() };
-    serde_json::from_str(&text).unwrap_or_default()
+    load_from(&candidates())
 }
 
 /// Writes the settings, best-effort. The directory is created when it is
-/// missing, and a failure at any step leaves the previous file in place and is
-/// not reported, because a read-only directory is a normal installation, not a
-/// fault.
+/// missing, the write goes through a sibling temp file and rename so a failure
+/// at any step leaves the previous file in place, and errors are not reported
+/// because a read-only directory is a normal installation, not a fault.
 pub(crate) fn save(state: &SavedState) {
     let Some(path) = path() else { return };
     if let Ok(text) = serde_json::to_string_pretty(state) {
-        let _ = std::fs::write(&path, text);
+        let _ = write_atomic(&path, &text);
     }
 }
 
@@ -449,5 +499,71 @@ mod tests {
         // leaves the decision to the directory the binary sits in.
         assert_eq!(platform_dirs_unix(Some("config"), None, None), Vec::<PathBuf>::new());
         assert_eq!(platform_dirs_unix(None, None, None), Vec::<PathBuf>::new());
+    }
+
+    /// `state::load` runs on every invocation, including non-interactive
+    /// `--json` runs and read-only router mounts. The failure this pins:
+    /// calling `pick()`/`accepts_write()` during load created missing
+    /// directories and wrote `.probe` files on every startup.
+    #[test]
+    fn test_load_is_strictly_read_only_and_creates_nothing() {
+        let base = std::env::temp_dir().join(format!("dpi-detector-state-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).expect("an empty temp directory");
+        let missing = base.join("missing");
+
+        assert_eq!(
+            load_from(&[missing.clone(), empty.clone()]),
+            SavedState::default()
+        );
+        assert!(!missing.exists(), "load must not create missing candidate directories");
+        assert!(!empty.join(PROBE).exists(), "load must not create a .probe file");
+        assert!(
+            std::fs::read_dir(&empty).expect("read empty dir").next().is_none(),
+            "load must leave an empty candidate directory untouched"
+        );
+
+        let expected = SavedState {
+            language: Some(Language::Ru),
+            concurrency: Some(20),
+            ..SavedState::default()
+        };
+        write_atomic(
+            &empty.join(FILE),
+            &serde_json::to_string_pretty(&expected).expect("serialize"),
+        )
+        .expect("write state");
+        assert_eq!(load_from(&[missing.clone(), empty]), expected);
+        assert!(!missing.exists(), "reading a later candidate must still not create earlier ones");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Saving over an existing state file replaces it cleanly through a sibling
+    /// temp file and leaves no orphan `.tmp` file behind.
+    #[test]
+    fn test_atomic_save_replaces_existing_file_without_leaving_temp() {
+        let base = std::env::temp_dir().join(format!("dpi-detector-state-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("temp directory");
+        let target = base.join(FILE);
+
+        write_atomic(&target, "{\"language\":\"en\"}").expect("first write");
+        write_atomic(&target, "{\"language\":\"ru\"}").expect("overwrite");
+
+        let parsed: SavedState =
+            serde_json::from_str(&std::fs::read_to_string(&target).expect("read state"))
+                .expect("valid json");
+        assert_eq!(parsed.language, Some(Language::Ru));
+
+        let entries: Vec<String> = std::fs::read_dir(&base)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![FILE.to_string()], "no leftover temp files: {entries:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -5,20 +5,23 @@
 //! step, 10 × 4 KB = 40 KB total). A break inside the DPI window
 //! (`tcp_block_min_kb`..`tcp_block_max_kb`) is reported as DETECTED.
 
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use http_body_util::{BodyExt, Limited};
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Limited};
 use hyper::Method;
+use parking_lot::RwLock;
 use rustls::pki_types::ServerName;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::classify::{
-    classify_connect_error_full, classify_read_error, Detail, DpiStatus, ProbeStage,
+    classify_connect_error_full, classify_read_error, Detail, DpiProbeStream, DpiProbeTracker,
+    DpiStatus, ProbeStage,
 };
 use crate::config::AppConfig;
 use crate::net::fingerprint::{http_identity, TlsFingerprint};
@@ -49,13 +52,28 @@ fn random_pool(size: usize) -> Vec<u8> {
 }
 
 /// One pool per process, not one per probe: 100 KB instead of 100 KB ×
-/// concurrency (5 MB at the shipped 50). It stays an `OnceLock` rather than a
-/// `LazyLock` because its size is the configured `fat_random_pool_size`, known
-/// only at runtime.
-static PAD_POOL: OnceLock<Vec<u8>> = OnceLock::new();
+/// concurrency (5 MB at the shipped 50). Held behind a `RwLock<Bytes>` rather
+/// than a `OnceLock` so a small first request (e.g. a smaller configured pool or
+/// a unit test) cannot freeze the pool below a later caller's `chunk_size` and
+/// panic on slice bounds; growing appends to the existing prefix so slices for
+/// earlier sizes stay identical.
+static PAD_POOL: RwLock<Bytes> = RwLock::new(Bytes::new());
 
-fn pad_pool(size: usize) -> &'static [u8] {
-    PAD_POOL.get_or_init(|| random_pool(size))
+fn pad_pool(size: usize) -> Bytes {
+    {
+        let pool = PAD_POOL.read();
+        if pool.len() >= size {
+            return pool.slice(..size);
+        }
+    }
+    let mut pool = PAD_POOL.write();
+    if pool.len() < size {
+        let mut buf = Vec::with_capacity(size);
+        buf.extend_from_slice(&pool);
+        buf.extend_from_slice(&random_pool(size - pool.len()));
+        *pool = Bytes::from(buf);
+    }
+    pool.slice(..size)
 }
 
 /// Which connection is being padded. A target keeps its bytes for the run, and
@@ -90,7 +108,8 @@ async fn connect_fat_target(
     use_tls: bool,
     cfg: &AppConfig,
 ) -> Result<HttpSender, (DpiStatus, Detail)> {
-    let tcp = match dial_tcp(&addr, Duration::from_secs_f64(cfg.fat_connect_timeout)).await {
+    let connect_timeout = Duration::from_secs_f64(cfg.fat_connect_timeout);
+    let tcp = match dial_tcp(&addr, connect_timeout).await {
         Ok(s) => s,
         Err(e) => return Err(e.verdict()),
     };
@@ -105,16 +124,36 @@ async fn connect_fat_target(
             }
         };
         let profile = TlsProfile::insecure(TlsFingerprint::from_config(cfg));
+        let tracker = DpiProbeTracker::new();
+        let probe_stream = DpiProbeStream::new(tcp, tracker.clone());
         let tls_stream = match timeout(
-            Duration::from_secs_f64(cfg.fat_connect_timeout),
-            TlsConnector::from(create_tls_config(&profile)).connect(server_name, tcp),
+            connect_timeout,
+            TlsConnector::from(create_tls_config(&profile)).connect(server_name, probe_stream),
         )
         .await
         {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
+                let (tracked, bytes_recv) = {
+                    let st = tracker.state.lock();
+                    (
+                        st.last_status.map(|status| {
+                            (status, st.last_error_msg.clone().unwrap_or(Detail::RstHello))
+                        }),
+                        st.bytes_recv,
+                    )
+                };
+                if let Some(verdict) = tracked {
+                    return Err(verdict);
+                }
                 let msg = e.to_string();
-                let (s, d) = classify_connect_error_full(&msg, e.raw_os_error(), Some(e.kind()), 0, ProbeStage::TlsHandshake);
+                let (s, d) = classify_connect_error_full(
+                    &msg,
+                    e.raw_os_error(),
+                    Some(e.kind()),
+                    bytes_recv,
+                    ProbeStage::TlsHandshake,
+                );
                 return Err((s, d));
             }
             Err(_) => {
@@ -122,30 +161,57 @@ async fn connect_fat_target(
             }
         };
         let alpn_h2 = negotiated_h2(&tls_stream);
-        match HttpSender::handshake(tls_stream, alpn_h2, TlsFingerprint::from_config(cfg)).await {
-            Ok(sender) => Ok(sender),
-            Err(e) => {
+        match timeout(
+            connect_timeout,
+            HttpSender::handshake(tls_stream, alpn_h2, TlsFingerprint::from_config(cfg)),
+        )
+        .await
+        {
+            Ok(Ok(sender)) => Ok(sender),
+            Ok(Err(e)) => {
                 let (msg, os_code, os_kind) = http_err_info(&e);
-                let (s, d) = classify_connect_error_full(&msg, os_code, os_kind, 0, ProbeStage::TlsConnected);
+                let (s, d) = classify_connect_error_full(
+                    &msg,
+                    os_code,
+                    os_kind,
+                    0,
+                    ProbeStage::TlsConnected,
+                );
                 Err((s, d))
             }
+            Err(_) => Err((
+                DpiStatus::Timeout,
+                Detail::TimeoutStage { stage: ProbeStage::TlsConnected.as_str().to_string() },
+            )),
         }
     } else {
         // No TLS, so no ALPN: HTTP/1.1 is the only protocol on the wire here.
-        match HttpSender::handshake(tcp, false, TlsFingerprint::from_config(cfg)).await {
-            Ok(sender) => Ok(sender),
-            Err(e) => {
+        match timeout(
+            connect_timeout,
+            HttpSender::handshake(tcp, false, TlsFingerprint::from_config(cfg)),
+        )
+        .await
+        {
+            Ok(Ok(sender)) => Ok(sender),
+            Ok(Err(e)) => {
                 let (msg, os_code, os_kind) = http_err_info(&e);
-                let (s, d) = classify_connect_error_full(&msg, os_code, os_kind, 0, ProbeStage::TcpConnect);
+                let (s, d) = classify_connect_error_full(
+                    &msg,
+                    os_code,
+                    os_kind,
+                    0,
+                    ProbeStage::TcpConnect,
+                );
                 Err((s, d))
             }
+            Err(_) => Err((
+                DpiStatus::Timeout,
+                Detail::TimeoutStage { stage: ProbeStage::TcpConnect.as_str().to_string() },
+            )),
         }
     }
 }
 
-/// KB actually handed to the socket before the failing chunk, rounded up: the
-/// detail reports the chunk the drop happened in, and cutting the remainder
-/// (`i * chunk_size / 1024`) made a 16 KB mark read as `15KB` on the default
 /// One row of test 3's report: the machine-readable shape `--json` carries and
 /// the table renders. It lives here, beside the probe, so a column added for the
 /// table is a change to a contract with a `SCHEMA_VERSION` behind it rather than
@@ -159,9 +225,25 @@ pub struct Tcp16Row {
     pub detail: Detail,
 }
 
+/// KB actually handed to the socket before the failing chunk, rounded up: the
+/// detail reports the chunk the drop happened in, and cutting the remainder
+/// (`i * chunk_size / 1024`) made a 16 KB mark read as `15KB` on the default
 /// 4000-byte chunks.
 fn kb_sent(chunks_sent: usize, chunk_size: usize) -> usize {
     (chunks_sent * chunk_size).div_ceil(1024)
+}
+
+/// Whether a canceled/closed chunk error should trigger a reconnect and single
+/// retry. Before `min_detect_chunk`, a keep-alive server closing between requests
+/// is benign; once inside the DPI detection window (`chunk_idx >= min_detect_chunk`),
+/// a cancel/close is the cut under test — reconnecting would reset the middlebox's
+/// per-connection byte counter and hide a 16–20 KB block.
+fn should_retry_closed_chunk(
+    chunk_idx: usize,
+    min_detect_chunk: usize,
+    canceled_or_closed: bool,
+) -> bool {
+    chunk_idx < min_detect_chunk && canceled_or_closed
 }
 
 /// Raw FAT probe. Returns (status, detail, rtt_secs).
@@ -237,19 +319,18 @@ pub async fn probe_tcp_16_20(
         let pad_str = if i > 0 {
             let max_start = pool.len().saturating_sub(chunk_size);
             let start_idx = pad_offset(max_start, i, conn);
-            // Borrowed from the pool, not owned: the pool is ASCII alphanumerics
-            // by construction (`random_pool`, pinned by `test_random_pool_ascii`),
-            // so the slice is already valid UTF-8 and the one owned copy of these
-            // bytes happens below, where the header value is built.
+            // Borrowed directly from the pool via `Cow::Borrowed`: the pool is
+            // ASCII alphanumerics by construction (`random_pool`, pinned by
+            // `test_random_pool_ascii`), so the slice is already valid UTF-8.
             std::str::from_utf8(&pool[start_idx..start_idx + chunk_size]).ok()
         } else {
             None
         };
 
-        let make_req = |pad: Option<&str>| -> HttpRequest<'_> {
-            let mut extras = vec![("Connection", "keep-alive".into())];
-            if let Some(p) = pad {
-                extras.push(("X-Pad", p.to_string().into()));
+        let make_req = || {
+            let mut extras = vec![("Connection", Cow::Borrowed("keep-alive"))];
+            if let Some(p) = pad_str {
+                extras.push(("X-Pad", Cow::Borrowed(p)));
             }
             HttpRequest {
                 method: Method::HEAD,
@@ -260,20 +341,24 @@ pub async fn probe_tcp_16_20(
             }
         };
 
-        let req = make_req(pad_str);
+        let req = make_req();
         let read_timeout = dynamic_timeout.unwrap_or(cfg.fat_read_timeout);
         let t0 = Instant::now();
 
         let mut res = timeout(Duration::from_secs_f64(read_timeout), sender.send(req)).await;
 
-        // If connection was closed concurrently between requests, reconnect and retry this chunk once
+        // If connection was closed concurrently between requests before the DPI
+        // window opens, reconnect and retry this chunk once. Once `i >= min_detect_chunk`,
+        // respect cancellation/close directly instead of resetting the TCP byte counter.
         if let Ok(Err(ref e)) = res {
             let (emsg, _, _) = http_err_info(e);
-            if (e.is_canceled() || emsg.contains("canceled") || sender.is_closed())
+            let canceled_or_closed =
+                e.is_canceled() || emsg.contains("canceled") || sender.is_closed();
+            if should_retry_closed_chunk(i, min_detect_chunk, canceled_or_closed)
                 && let Ok(new_sender) = connect_fat_target(addr, target_ip, sni, use_tls, cfg).await
             {
                 sender = new_sender;
-                let retry_req = make_req(pad_str);
+                let retry_req = make_req();
                 res = timeout(Duration::from_secs_f64(read_timeout), sender.send(retry_req)).await;
             }
         }
@@ -411,6 +496,37 @@ mod tests {
     #[test]
     fn pad_pool_is_built_once() {
         assert_eq!(pad_pool(4_000), pad_pool(4_000));
+    }
+
+    /// A small first request must not freeze the shared pool below a larger
+    /// later `chunk_size`: `OnceLock` locked the pool to the first caller's
+    /// size, so a subsequent call with a larger chunk panicked on slice bounds.
+    #[test]
+    fn pad_pool_grows_for_larger_chunk_size_without_panicking() {
+        let small = pad_pool(64);
+        assert_eq!(small.len(), 64);
+        let large = pad_pool(16_384);
+        assert_eq!(large.len(), 16_384);
+        assert_eq!(&large[..64], &small[..]);
+        assert!(large.iter().all(|b| b.is_ascii_alphanumeric()));
+
+        // Slicing a chunk from the grown pool must stay in bounds.
+        let chunk_size = 8_192;
+        let max_start = large.len().saturating_sub(chunk_size);
+        let start = pad_offset(max_start, 1, conn_key("192.0.2.1".parse().unwrap(), 443, "example.com"));
+        assert_eq!(large[start..start + chunk_size].len(), chunk_size);
+    }
+
+    /// Inside the DPI detection window (`i >= min_detect_chunk`), a canceled or
+    /// closed connection must not trigger a silent reconnect that resets the
+    /// connection's byte counter and hides a 16–20 KB block.
+    #[test]
+    fn cancel_inside_detect_window_does_not_retry() {
+        assert!(should_retry_closed_chunk(1, 4, true));
+        assert!(should_retry_closed_chunk(3, 4, true));
+        assert!(!should_retry_closed_chunk(4, 4, true));
+        assert!(!should_retry_closed_chunk(5, 4, true));
+        assert!(!should_retry_closed_chunk(1, 4, false));
     }
 
     /// Every chunk of one connection must take its own slice: HTTP/2 indexes a

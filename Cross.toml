@@ -1,11 +1,23 @@
 [build.env]
 passthrough = ["RUSTFLAGS"]
 
+# Cross 0.2.5 images ship Ubuntu 18.04 (glibc 2.27), while Rust >= 1.100 host
+# `std` (used by `build.rs` inside the container) requires `gettid@GLIBC_2.30`.
+# Pinning each target's `main` image by digest gives glibc >= 2.31 (Ubuntu 20.04
+# for MIPS, Ubuntu 24.04 for ARM/Android) without relying on a floating tag.
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl@sha256:fc381e513e8dfdf737bb51499c2c9ffcd02e327ceb37347e4bc36dc080e5a9db"
+
+[target.armv7-unknown-linux-musleabihf]
+image = "ghcr.io/cross-rs/armv7-unknown-linux-musleabihf@sha256:92a6b141f69e713df4c663dae9a351ed06f3141a03001516239c18aa27ce81e0"
+
 [target.mipsel-unknown-linux-musl]
 build-std = true
+image = "ghcr.io/cross-rs/mipsel-unknown-linux-musl@sha256:87f9a89250ae7fb0020f989a0f88ffb1b77039ed6f51934622f30cd1fdd997ca"
 
 [target.mips-unknown-linux-musl]
 build-std = true
+image = "ghcr.io/cross-rs/mips-unknown-linux-musl@sha256:3ecf0f23518046694a0e843406c3e019a623e32d93ff4f728c509519a2272c67"
 
 [target.aarch64-linux-android]
 # `edge` is a moving tag, and the only floating reference in this file: the 0.2.5
@@ -13,3 +25,6 @@ build-std = true
 # digest instead, which is the exact image that was tested — bump it deliberately,
 # with the android-arm64 leg in a dispatch run.
 image = "ghcr.io/cross-rs/aarch64-linux-android@sha256:70aadcaff67a1e25235248fa8a5312cb5c1735d7def8c5ade78f0d817be0aeda"
+
+[target.armv7-linux-androideabi]
+image = "ghcr.io/cross-rs/armv7-linux-androideabi@sha256:f695fa4554198872403752013d16205212fdd45a643e9170c2a498d7d1335595"
