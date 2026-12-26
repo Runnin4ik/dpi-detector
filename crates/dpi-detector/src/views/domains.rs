@@ -90,6 +90,19 @@ fn row_details(lines: &[DetailLine], lang: Language) -> String {
         .join("\n")
 }
 
+/// Drops the optional `({})` IP-list placeholder from a resolve-note template
+/// when too many distinct IPs were seen, without leaving a stray space before
+/// `:` or a duplicated `: :`.
+fn strip_ip_slot(template: &str) -> String {
+    if template.contains(": ({}):") {
+        template.replacen(": ({}):", ":", 1)
+    } else if template.contains(" ({})") {
+        template.replacen(" ({})", "", 1)
+    } else {
+        template.replacen("({})", "", 1)
+    }
+}
+
 /// Post-table DNS resolve notes (stubs, fake-ip, DoH recommendation).
 pub(crate) fn render_dns_resolve_notes(entries: &[DomainEntry], msg: &Messages) -> String {
     use dpi_core::probe::domains::FakeIpType;
@@ -135,7 +148,7 @@ pub(crate) fn render_dns_resolve_notes(entries: &[DomainEntry], msg: &Messages) 
             let s = msg.dns_isp_stub.replacen("{}", &ips.join(", "), 1).replacen("{}", &total.to_string(), 1);
             out.push_str(&format!("{}\n", s));
         } else {
-            let s = msg.dns_isp_stub.replacen("({})", "", 1).replacen("{}", &total.to_string(), 1);
+            let s = strip_ip_slot(msg.dns_isp_stub).replacen("{}", &total.to_string(), 1);
             out.push_str(&format!("{}\n", s));
         }
     }
@@ -146,7 +159,7 @@ pub(crate) fn render_dns_resolve_notes(entries: &[DomainEntry], msg: &Messages) 
             let s = msg.dns_local_ip.replacen("{}", &ips.join(", "), 1).replacen("{}", &total.to_string(), 1);
             out.push_str(&format!("{}\n", s));
         } else {
-            let s = msg.dns_local_ip.replacen("({})", "", 1).replacen("{}", &total.to_string(), 1);
+            let s = strip_ip_slot(msg.dns_local_ip).replacen("{}", &total.to_string(), 1);
             out.push_str(&format!("{}\n", s));
         }
     }
@@ -247,5 +260,35 @@ mod tests {
         );
         assert!(v6.contains("NO IPV6"), "{v6}");
         assert!(!v6.contains("DNS FAIL"), "{v6}");
+    }
+
+    /// When more than three distinct stub or local IPs are seen, the optional
+    /// `({})` IP list is omitted: it must not leave a stray space before `:`
+    /// (`"IP : for 4 domains"`) or a double colon (`": : for 4 domains"`), in
+    /// any language.
+    #[test]
+    fn resolve_notes_omit_many_stub_ips_without_stray_spaces_or_colons() {
+        use crate::i18n::get_messages;
+
+        let mut entries = Vec::new();
+        for i in 1..=4 {
+            let mut isp = row(&format!("isp{i}.example"), DpiStatus::DnsFake, Detail::None);
+            isp.resolved = Some(format!("198.51.100.{i}").parse().unwrap());
+            entries.push(isp);
+
+            let mut local = row(&format!("local{i}.example"), DpiStatus::LocalIp, Detail::None);
+            local.resolved = Some(format!("127.0.0.{i}").parse().unwrap());
+            entries.push(local);
+        }
+
+        for lang in Language::ALL {
+            let msg = get_messages(lang);
+            let notes = render_dns_resolve_notes(&entries, &msg);
+            assert!(!notes.contains(" :"), "{lang:?} has stray space before colon: {notes}");
+            assert!(!notes.contains(": :"), "{lang:?} has duplicate colon: {notes}");
+            assert!(!notes.contains("  "), "{lang:?} has double space: {notes}");
+            assert!(!notes.contains("{}"), "{lang:?} has unfilled placeholder: {notes}");
+            assert!(notes.contains('4'), "{lang:?} keeps the count: {notes}");
+        }
     }
 }

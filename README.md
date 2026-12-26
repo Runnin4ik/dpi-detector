@@ -128,8 +128,8 @@ irm https://raw.githubusercontent.com/Runnin4ik/dpi-detector/rust/install.ps1 | 
 # Быстрая проверка доступности сайтов (тест 2) для конкретных доменов
 dpi-detector -t 2 -d discord.com -d rutracker.org
 
-# Полный прогон всех диагностик (0-6) с выводом чистого JSON в файл
-dpi-detector -t 0123456 --json -o report.json
+# Полный прогон всех диагностик (0–6 и 8) с выводом чистого JSON в файл
+dpi-detector -t 01234568 --json -o report.json
 
 # Проверка через VPN / сетевой интерфейс WireGuard
 dpi-detector -t 2 -i wg0
@@ -147,6 +147,7 @@ dpi-detector -t 2 --fingerprint chrome146
 * `domains.txt` — список доменов для теста доступности 2 (пресет `default`).
 * `domains-youtube.txt` — пресет `youtube`: видеохостинг, его CDN и кэши Google внутри операторов (GGC).
 * `domains-ru.txt` — пресет `ru`: российские сервисы, которые ведут себя иначе при зарубежном адресе.
+* `quic_unsupported.txt` — список хостов без поддержки HTTP/3, для которых колонка QUIC в тесте 2 не отправляет Initial (в ячейке выводится `—`, а итог колонки считает только остальные домены).
 * `burst-domains.txt` — список доменов для теста отпечатков 6.
 * `tcp16.json` — эндпоинты и порты для проверки блокировок по объему (тест 3).
 * `whitelist_sni.txt` — пул доверенных SNI для теста 4.

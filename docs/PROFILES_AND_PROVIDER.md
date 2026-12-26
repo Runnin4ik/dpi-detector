@@ -55,6 +55,17 @@ Direct crypto dependencies of `dpi-core` (workspace dependencies): `ml-kem 0.3`,
 `x25519-dalek 2`, `p256 0.13`, `sha2 0.10`, `aes-gcm 0.10`,
 `chacha20poly1305 0.10`, `hkdf 0.12`, `rand 0.8`.
 
+> **Current versions note (post-2026-10-01):** All measurement tables in §§4–7
+> stand as the historical 2026-10-01 baseline. Since then, the workspace has
+> moved forward to **Rust 1.101.0** (`rust-toolchain.toml`, with
+> `nightly-2026-12-25` and glibc ≥ 2.31 `main` cross image digests in
+> `Cross.toml` for the `-Z build-std` rows), **`rustls 0.23.49`** (where
+> `crypto_provider()` explicitly pins `[X25519, SECP256R1, SECP384R1]` to keep
+> the base-form ClientHello unchanged after 0.23.48 moved P-384 ahead of
+> X25519), **`hyper 1.13.1`** (HTTP/1.1-only, with `http2` driving HTTP/2),
+> **`serde-saphyr 3.1`**, `x25519-dalek 3`, and `p256 0.14`. `[profile.release]`
+> also enables `trim-paths = "object"` (stabilized in Cargo 1.101).
+
 ---
 
 ## 2. What `ring` 0.17.14 has, and what it does not

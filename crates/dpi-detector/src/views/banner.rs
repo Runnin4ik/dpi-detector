@@ -1,6 +1,6 @@
 //! The banner and the fingerprint header: what a report opens with.
 
-use crate::i18n::{Messages, fingerprint_label};
+use crate::i18n::{Messages, fingerprint_label, sanitize_peer_text};
 use dpi_core::net::fingerprint::TlsFingerprint;
 use dpi_core::net::netinfo::{Intercept, ListFix, Missing, Problem, Unchecked};
 use dpi_core::profile::RegionProfile;
@@ -122,6 +122,7 @@ fn unchecked_text(msg: &Messages, unchecked: Unchecked) -> String {
 }
 
 pub(crate) fn render_banner(msg: &Messages, _profile: RegionProfile, badge: &str) -> String {
+    let badge = sanitize_peer_text(badge);
     let badge_colored = if badge.starts_with("✓") {
         format!("\x1b[38;2;90;247;142m{}\x1b[0m", badge)
     } else if badge.starts_with("↑") {
@@ -411,5 +412,22 @@ mod tests {
         // The baseline has no caveat: nobody is impersonated, nothing to warn
         // about.
         assert!(!render_fingerprint_header(TlsFingerprint::Rustls, &en).contains(en.fingerprint_note));
+    }
+
+    /// The update badge carries the remote release manifest's version string:
+    /// any terminal escape sequence embedded in it must be stripped before it
+    /// enters the banner panel.
+    #[test]
+    fn banner_sanitizes_peer_escapes_in_badge() {
+        let msg = get_messages(Language::En);
+        let out = render_banner(
+            &msg,
+            RegionProfile::Ru,
+            "↑ New version available 9.9.9\x1b]0;PWNED\x07\x1b[?25l",
+        );
+        assert!(!out.contains("PWNED"), "OSC title payload stripped: {out:?}");
+        assert!(!out.contains("\x1b]"), "no OSC sequence survives: {out:?}");
+        assert!(!out.contains("\x1b[?25l"), "no CSI escape survives: {out:?}");
+        assert!(out.contains("↑ New version available 9.9.9"), "clean version preserved: {out}");
     }
 }

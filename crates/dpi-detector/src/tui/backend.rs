@@ -43,21 +43,85 @@ pub(crate) fn set_has_vt(v: bool) {
 pub(crate) fn has_vt() -> bool {
     *HAS_VT.get().unwrap_or(&true)
 }
-/// Strips all ANSI SGR escape sequences (`\x1b[...m` and `\x1b[...K`) from a string.
+/// Visits every visible (non-escape) character of `s`, skipping CSI
+/// (`ESC [ ... <0x40..=0x7E>`), OSC (`ESC ] ... BEL` / `ESC ] ... ST`),
+/// DCS/SOS/PM/APC string payloads (`... ST`), nF escapes, and two-character
+/// escapes while preserving plain newlines, carriage returns and tabs.
+pub(crate) fn for_each_plain_char(s: &str, mut f: impl FnMut(char)) {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI: parameter/intermediate bytes followed by one final byte in 0x40..=0x7E.
+                Some('[') => {
+                    chars.next();
+                    while let Some(&n) = chars.peek() {
+                        if n == '\x1b' {
+                            break;
+                        }
+                        chars.next();
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: payload runs to BEL (`\x07`), ST (`ESC \`), or C1 ST (`\u{9c}`).
+                Some(']') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' || n == '\u{9c}' {
+                            break;
+                        }
+                        if n == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // DCS/SOS/PM/APC: string payloads terminated by ST (`ESC \`) or C1 ST (`\u{9c}`).
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\u{9c}' {
+                            break;
+                        }
+                        if n == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // nF escape (e.g. `ESC ( B`): intermediate bytes 0x20..=0x2F, then final 0x30..=0x7E.
+                Some(n) if ('\u{20}'..='\u{2f}').contains(&n) => {
+                    chars.next();
+                    while let Some(&m) = chars.peek() {
+                        if ('\u{20}'..='\u{2f}').contains(&m) {
+                            chars.next();
+                        } else {
+                            if ('\u{30}'..='\u{7e}').contains(&m) {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                // Two-character escape (`ESC 7`, `ESC c`, `ESC =`, ...).
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        f(c);
+    }
+}
+
+/// Strips ANSI escape sequences (SGR, non-SGR CSI, OSC, DCS/ST, and two-byte
+/// escapes) from a string while keeping plain text and line breaks intact.
 pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_escape = false;
-    for c in s.chars() {
-        if c == '\x1b' {
-            in_escape = true;
-        } else if in_escape {
-            if c.is_ascii_alphabetic() {
-                in_escape = false;
-            }
-        } else {
-            out.push(c);
-        }
-    }
+    for_each_plain_char(s, |c| out.push(c));
     out
 }
 
@@ -424,9 +488,33 @@ pub(crate) fn detect_vt() -> bool {
     term != "dumb" && term != "linux"
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `strip_ansi` must strip non-SGR CSI sequences (including non-alphabetic
+    /// ECMA-48 final bytes in `0x40..=0x7E` like `@` and `~`) as well as OSC
+    /// sequences terminated by BEL or ST (`ESC \`). Previously it stopped on
+    /// the first ASCII letter, leaking OSC payloads and eating text after
+    /// non-letter CSI finals.
+    #[test]
+    fn strip_ansi_handles_non_sgr_csi_and_osc() {
+        assert_eq!(strip_ansi("\x1b[1;32mOK\x1b[0m"), "OK");
+        assert_eq!(strip_ansi("\x1b[2J\x1b[Hhello\x1b[K\x1b[?25l"), "hello");
+        assert_eq!(strip_ansi("\x1b[1@a\x1b[5~b\x1b[0`c"), "abc");
+        assert_eq!(strip_ansi("pre\x1b]0;Window Title\x07post"), "prepost");
+        assert_eq!(
+            strip_ansi("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
+        assert_eq!(strip_ansi("a\x1bPdcs payload\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("\x1b(Bhello\x1b7!\x1b8"), "hello!");
+        // Unterminated escape sequences stop cleanly without panicking.
+        assert_eq!(strip_ansi("hi\x1b]0;unterminated"), "hi");
+        assert_eq!(strip_ansi("\x1b[1;2\x1b[32mhi"), "hi");
+        assert_eq!(strip_ansi("line1\r\nline2\tcol"), "line1\r\nline2\tcol");
+    }
+
     /// Windows 7/8 consoles have no VT processing: the SNI rows keep their
     /// colors only if every SGR code they emit lands on a Win32 attribute. The
     /// codes are the ones `render_whitelist` writes (cyan provider, dim ASN,

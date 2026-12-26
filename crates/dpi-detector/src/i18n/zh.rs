@@ -38,7 +38,7 @@ pub(crate) fn messages() -> Messages {
         burst_settings_title: "测试 6 设置",
         burst_field_attempts: "每主机尝试次数",
         burst_field_timeout: "超时秒数",
-        burst_field_gap: "请求前延迟",
+        burst_field_gap: "请求间延迟",
         burst_gap_value: "{}毫秒",
         burst_field_domain: "要测试的域名",
         burst_domain_placeholder: "按 → 开始输入",
@@ -219,7 +219,7 @@ pub(crate) fn messages() -> Messages {
         ggc_scan_summary: "扫描 {}: 已检查 {}，节点 {}",
         ggc_scan_partial: "因时间预算停止",
         invalid_concurrency_flag: "--concurrency 参数必须是 >= 1 的整数。",
-        tui_unavailable: "\r\n交互式菜单 (TUI) 在此终端中不可用 [{}]。\r\n请使用命令行参数运行诊断:\r\n\x1b[36m  dpi-detector -t 1\x1b[0m       — DNS 服务器测试\r\n\x1b[36m  dpi-detector -t 1,2,3\x1b[0m   — 基础测试 (DNS + 网站 + TCP16)\r\n\x1b[36m  dpi-detector -t 12345\x1b[0m   — 全部测试\r\n\x1b[36m  dpi-detector --help\x1b[0m     — 完整参数列表\r\n\r\n",
+        tui_unavailable: "\r\n交互式菜单 (TUI) 在此终端中不可用 [{}]。\r\n请使用命令行参数运行诊断:\r\n\x1b[36m  dpi-detector -t 1\x1b[0m         — DNS 服务器测试\r\n\x1b[36m  dpi-detector -t 1,2,3\x1b[0m     — 基础测试 (DNS + 网站 + TCP16)\r\n\x1b[36m  dpi-detector -t 01234568\x1b[0m  — 全部测试\r\n\x1b[36m  dpi-detector --help\x1b[0m       — 完整参数列表\r\n\r\n",
 
         unavailable_ascii: "unavailable",
         proxy_in_use: "使用代理",

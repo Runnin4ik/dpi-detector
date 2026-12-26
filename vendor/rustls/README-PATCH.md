@@ -170,13 +170,15 @@ patch -p1 -d vendor/rustls < PATCH.diff      # expect hunks only in the files ab
   pre-patch binary byte for byte on the local stand (verified: identical in all
   three stand modes apart from the new additive `tls_fingerprint` key).
 
-Binary size, measured (release, `opt-level = "z"`, LTO): pre-patch 3.17 MB;
-with this patch and `ml-kem` but without the compression features 3.25 MB; with
-`brotli` + `zlib` enabled — which the profile needs to decode the
-`CompressedCertificate` Cloudflare sends once extension 27 is advertised —
-4.32 MB. Dropping the two features is possible: it costs
-1.07 MB less and one extension of fidelity, because the profile must then stop
-advertising `compress_certificate`.
+Binary size, measured historically when rustls's own compression features were
+still enabled (release, `opt-level = "z"`, LTO): pre-patch 3.17 MB; with this
+patch and `ml-kem` but without the compression features 3.25 MB; with `brotli` +
+`zlib` enabled — which the profile needed to decode the `CompressedCertificate`
+Cloudflare sends once extension 27 is advertised — 4.32 MB. Those
+compressor-linking rustls features have since been replaced by decode-only
+`brotli-decompressor`, `zlib-rs`, and `ruzstd` in
+`crates/dpi-core/src/net/cert_compression.rs` (dropping brotli's unused encoder
+and tables while adding zstd decoding for Firefox).
 
 Findings worth keeping in mind when editing the profile — each one was a real
 failing handshake or a real mismatched fingerprint, not a theoretical concern:
@@ -326,8 +328,11 @@ failing handshake or a real mismatched fingerprint, not a theoretical concern:
 
 * **Certificate compression is advertised only if it can be decoded.** The
   profile asks for `compress_certificate` (extension 27) because a browser sends
-  it; that requires the `brotli` and `zlib` features of rustls (enabled in the
-  workspace `Cargo.toml`). Without them Cloudflare answers with a
-  `CompressedCertificate` we cannot read and the handshake dies — i.e. the probe
-  would report its own bug as censorship. The features must stay on: they are
-  what separates "our profile is broken" from a real verdict.
+  it; instead of rustls's compressor-linking `brotli`/`zlib` features, decoding
+  uses the decode-only `brotli-decompressor`, `zlib-rs`, and `ruzstd` crates
+  wired in `crates/dpi-core/src/net/cert_compression.rs`. Without those
+  decompressors registered, Cloudflare answers with a `CompressedCertificate` we
+  cannot read and the handshake dies — i.e. the probe would report its own bug
+  as censorship. They must stay registered whenever a profile advertises
+  extension 27: that is what separates "our profile is broken" from a real
+  verdict.

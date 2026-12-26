@@ -38,7 +38,7 @@ pub(crate) fn messages() -> Messages {
         burst_settings_title: "Настройки теста 6",
         burst_field_attempts: "Попыток на домен",
         burst_field_timeout: "Таймаут в секундах",
-        burst_field_gap: "Задержка перед запросами",
+        burst_field_gap: "Задержка между запросами",
         burst_gap_value: "{}мс",
         burst_field_domain: "Домен для тестирования",
         burst_domain_placeholder: "Переключитесь для ввода",
@@ -159,7 +159,7 @@ pub(crate) fn messages() -> Messages {
         dns_isp_stub: "DNS вернул IP заглушки провайдера ({}): у {} доменов",
         dns_local_ip: "DNS вернул локальные IP (работает AdGuard/hosts?): ({}): у {} доменов",
         dns_fail_detected: "У {} сайтов обнаружен DNS FAIL",
-        doh_flush_guide: "Рекомендация: Настройте DoH на вашем устройстве и роутере\n\nПосле настройки сбросьте кеш DNS:\nWindows: ipconfig /flushdns\nMacOS: sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder\nLinux: sudo resolvectl flush-caches\n",
+        doh_flush_guide: "Рекомендация: Настройте DoH на вашем устройстве и роутере\n\nПосле настройки сбросьте кеш DNS:\nWindows: ipconfig /flushdns\nmacOS: sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder\nLinux: sudo resolvectl flush-caches\n",
 
         tcp16_check_title: "Проверка TCP 16-20KB блокировки",
         no_port_443_targets: "Нет целей с портом 443 для теста белых SNI.\n",
@@ -223,7 +223,7 @@ pub(crate) fn messages() -> Messages {
         ggc_scan_summary: "Перебор {}: проверено {}, узлов {}",
         ggc_scan_partial: "остановлен по времени",
         invalid_concurrency_flag: "Параметр --concurrency должен быть целым числом >= 1.",
-        tui_unavailable: "\r\nИнтерактивное меню (TUI) недоступно в этом терминале [{}].\r\nЗапустите диагностику с параметрами:\r\n\x1b[36m  dpi-detector -t 1\x1b[0m       — проверка DNS-серверов\r\n\x1b[36m  dpi-detector -t 1,2,3\x1b[0m   — базовые тесты (DNS + сайты + TCP16)\r\n\x1b[36m  dpi-detector -t 12345\x1b[0m   — все тесты\r\n\x1b[36m  dpi-detector --help\x1b[0m     — список всех параметров\r\n\r\n",
+        tui_unavailable: "\r\nИнтерактивное меню (TUI) недоступно в этом терминале [{}].\r\nЗапустите диагностику с параметрами:\r\n\x1b[36m  dpi-detector -t 1\x1b[0m         — проверка DNS-серверов\r\n\x1b[36m  dpi-detector -t 1,2,3\x1b[0m     — базовые тесты (DNS + сайты + TCP16)\r\n\x1b[36m  dpi-detector -t 01234568\x1b[0m  — все тесты\r\n\x1b[36m  dpi-detector --help\x1b[0m       — список всех параметров\r\n\r\n",
 
         unavailable_ascii: "unavailable",
         proxy_in_use: "Используется прокси",

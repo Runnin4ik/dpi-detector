@@ -4,7 +4,7 @@
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 use dpi_core::classify::DpiStatus;
 use dpi_core::config::AppConfig;
-use crate::i18n::{Messages, detail_text, format_bidi};
+use crate::i18n::{Messages, detail_text, format_bidi, sanitize_peer_text};
 use dpi_core::probe::dns_avail::{
     DnsAvailReport, ProbeKind, fakeip_sub, known_resolver, net24, org_label, subst_counts,
 };
@@ -285,7 +285,8 @@ pub(crate) fn render_dns_availability(report: &DnsAvailReport, cfg: &AppConfig, 
                             // The colour is about the network the query left
                             // through: a known one is green, an unknown one red.
                             Some(org) => {
-                                let label = org_label(org);
+                                let clean_org = sanitize_peer_text(org);
+                                let label = org_label(&clean_org);
                                 let color = if known_resolver(&label, &cfg.dns_known_resolver_names) {
                                     Color::Green
                                 } else {
@@ -876,6 +877,49 @@ mod tests {
         assert!(
             !clean.contains(&ru.dns_no_ca_bundle_note.replace("{}", "0")),
             "a run that skipped nothing gets no note: {clean}"
+        );
+    }
+
+    /// Team Cymru egress org strings arrive from remote DNS TXT records: any
+    /// terminal escape sequence inside them must be stripped before reaching
+    /// the DNS availability table.
+    #[test]
+    fn egress_cymru_org_loses_peer_escapes() {
+        use dpi_core::probe::dns_avail::{DnsAvailReport, ProbeKey, ProbeKind};
+        use std::collections::HashMap;
+
+        let mut report = DnsAvailReport {
+            allowed: vec!["vk.ru".to_string()],
+            udp_servers: vec![("198.51.100.1".to_string(), "Example".to_string(), 53)],
+            all_names: vec!["Example".to_string()],
+            ..Default::default()
+        };
+        let key = ProbeKey {
+            kind: ProbeKind::Udp,
+            addr: "198.51.100.1".to_string(),
+            name: "Example".to_string(),
+        };
+        report.raw.insert(key, HashMap::from([("vk.ru".to_string(), Some(10.0))]));
+        report.egress.insert(
+            ("198.51.100.1".to_string(), "Example".to_string()),
+            Some("203.0.113.1".parse().unwrap()),
+        );
+        report.org_names.insert(
+            "203.0.113.1".to_string(),
+            "GOO\x1b]0;PWNED\x07GLE\x1b[?25l - Google LLC".to_string(),
+        );
+
+        let out = render_dns_availability(
+            &report,
+            &AppConfig::default(),
+            &crate::i18n::get_messages(crate::i18n::Language::En),
+        );
+        assert!(!out.contains("PWNED"), "OSC payload stripped: {out:?}");
+        assert!(!out.contains("\x1b]"), "no OSC sequence survives: {out:?}");
+        assert!(!out.contains("\x1b[?25l"), "no cursor-hide CSI survives: {out:?}");
+        assert!(
+            out.contains("\x1b[32m198.51.100.1→GOOGLE"),
+            "sanitized org still renders cleanly and matches whitelist: {out}"
         );
     }
 }

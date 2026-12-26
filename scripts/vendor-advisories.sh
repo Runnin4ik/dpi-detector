@@ -36,7 +36,16 @@ mkdir -p "$out"
             echo "::error::$(basename "$dir") has no name/version in its Cargo.toml" >&2
             exit 1
         fi
-        printf '%s = "=%s"\n' "$name" "$version"
+        case "$name" in
+            rustls)
+                # Match root Cargo.toml: rustls defaults to `aws-lc-rs`, which
+                # this workspace disables in favour of `ring`.
+                printf 'rustls = { version = "=%s", default-features = false, features = ["std", "tls12", "ring"] }\n' "$version"
+                ;;
+            *)
+                printf '%s = "=%s"\n' "$name" "$version"
+                ;;
+        esac
         printf '   %s %s\n' "$name" "$version" >&2
     done
 } > "$out/Cargo.toml"
@@ -49,6 +58,7 @@ cat > "$out/deny.toml" <<'EOF'
 # repository's deny.toml.
 [advisories]
 version = 2
+yanked = "deny"
 EOF
 
 # The generated crate needs a target, or cargo refuses the manifest outright.
@@ -93,4 +103,4 @@ if ! "$cargo_bin" generate-lockfile --quiet; then
     exit 1
 fi
 
-"$deny_bin" deny --locked --config "$out/deny.toml" check advisories
+"$deny_bin" deny --locked --config deny.toml check advisories

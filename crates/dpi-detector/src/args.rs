@@ -43,7 +43,7 @@ pub(crate) struct CliArgs {
     pub burst_profiles: Option<String>,
     /// Test 6: pinned TLS version, `1.2` or `1.3`.
     pub burst_tls: Option<String>,
-    /// Test 6: ALPN to offer, `h2` or `http/1.1`.
+    /// Test 6: ALPN to offer, `h2`, `http/1.1`, or `h3`.
     pub burst_alpn: Option<String>,
     /// Test 6: one edit applied to every profile's ClientHello.
     pub burst_variant: Option<String>,
@@ -70,7 +70,6 @@ pub(crate) fn command(msg: &Messages) -> Command {
                 .short('t')
                 .long("tests")
                 .value_name("TESTS")
-                .help_heading(msg.cli_options_heading)
                 .help_heading(msg.cli_options_heading)
                 .help(msg.cli_tests),
         )

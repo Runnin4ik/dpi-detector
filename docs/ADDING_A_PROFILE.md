@@ -67,7 +67,8 @@ dumper. Two consequences are visible right in the record. The HTTP identity of s
 record is a **minimum**: the library has no HTTP layer, so there is exactly the
 `User-Agent` of its version and `accept-encoding`, with no `sec-ch-*` and no h1
 priority — and that is not a measurement but a declared boundary. The h2 preface
-stays hyper's default: the spec has none of its own, and inventing one would already
+stays the baseline `BASELINE_H2` default (sent through the `http2` crate; `hyper`
+is HTTP/1.1-only): the spec has none of its own, and inventing one would already
 stop being transcription. In the harness such rows are marked `utls:HelloX` in
 `PROFILES`, and only `hello` and `hello-diff` apply to them — bytes against bytes;
 `captures`, `echo`, `echo-diff`, `headers`, `headers-diff` and `flags` skip them,
@@ -250,7 +251,8 @@ are named here so the reader does not have to look for them elsewhere:
   hello of about 560 bytes against the wrapper's 1719 — with the group list, the
   extension set, the ciphers and the shuffle all matching, and JA4 (no group
   list, no shares) equal to the wrapper's own key.
-* **No h2 preface at all.** All nine send HTTP/2 with hyper's default settings: the
+* **No h2 preface at all.** All nine send HTTP/2 with the baseline `BASELINE_H2`
+  defaults (through the `http2` crate; `hyper` is HTTP/1.1-only): the
   spec has no preface of its own, and inventing one is no longer transcription. The
   other records have their preface taken from the wrapper, and the difference is
   visible only on the wire: `hello` does not carry the preface, and `echo` is not
@@ -318,5 +320,5 @@ as Chrome 133–146 in §1, not a divergence from the source.
   are transcribed from uTLS specs and are checked against the bytes our dumper takes
   from them (§2). What has to be declared rather than measured in that case is the
   HTTP layer: the library lacks it, so the identity of these records is minimal and
-  the h2 preface is hyper's. Such a boundary is named in the record itself and in
+  the h2 preface is the `BASELINE_H2` default (through `http2`). Such a boundary is named in the record itself and in
   §5, so that no one later mistakes it for a measurement.

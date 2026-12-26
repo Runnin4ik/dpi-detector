@@ -14,12 +14,12 @@ smaller, clearer or cheaper. Such a change MUST land as ONE commit with code, te
 Terms overloaded here — read from context:
 
 - `test`: diagnostic 0–6 and 8 (`--tests 2`), NOT unit test (`cargo test`); `7` is the legend. "test 2 is broken" = the diagnostic.
-- `profile`: censorship region (`--profile ru|ir|cn|global`), build profile (`--profile release-local|release-router`), TLS fingerprint (`--fingerprint chrome146`, 30 total).
+- `profile`: censorship region (`--profile ru|ir|cn|global`), build profile (`--profile release-local|release-router`), TLS fingerprint (`--fingerprint chrome146`, 33 total).
 
 ## Architecture & Data Flow
 
 Acyclic: `classify` (stage tracking, `DpiStatus`, `Detail`) → `net` (TCP/TLS,
-fingerprints) → `dns` (UDP/DoH/DoT/SOCKS) → `probe` (tests 0–6); `config`/`profile`
+fingerprints) → `dns` (UDP/DoH/DoT/SOCKS) → `probe` (tests 0–6 and 8); `config`/`profile`
 beside. `net/` NEVER reaches `dns/`; `dns/` NEVER reaches `probe/`. Binary owns the
 interface — CLI, TUI, `--json`, i18n — NEVER implements probing.
 
@@ -33,9 +33,9 @@ core, no `anyhow`, no `unwrap()` outside tests. Logs: `tracing` (`WARN`; `-v` �
 
 ## Key Directories
 
-- `crates/dpi-core/src/classify/` — `types.rs` (`DpiStatus`, 39 variants, `ConnectionStage`), `detail.rs` (`Detail`, `AlertKind`, `StackKind`), `classifier.rs` (error ⇒ verdict), `stream.rs` (`DpiProbeStream`).
-- `crates/dpi-core/src/net/` — `tcp.rs`, `tls.rs` (`TlsProfile`, cert verifier), `fingerprint/` (33 profiles: `shapes/`, `identity.rs`, `h2.rs`, `variant.rs`), `http.rs` (the h1/h2 sender with the fingerprint on it), `http_client.rs` (the control-plane GET: the public-IP echo and the release manifest), `connector.rs` (`DpiTlsConnector`), `ja3.rs`/`ja4.rs`, `pq_kx.rs`, `quic.rs` (the RFC 9000 Initial: header protection, the `CRYPTO` stream, the RFC 9001 §5.2 keys), `cert_compression.rs`, `hpke.rs`, `follow_up.rs`, `bind.rs`, `sysinfo/`, `netinfo.rs` (a re-export facade over the last three, nine consumers in the binary).
-- `crates/dpi-core/src/dns/` — `wire.rs` (RFC 1035), `udp.rs`, `doh.rs`, `dot.rs`, `socks.rs`, `resolve.rs`, `cymru.rs` (Team Cymru ASN/org over DoH TXT).
+- `crates/dpi-core/src/classify/` — `types.rs` (`DpiStatus`, 41 variants, `ConnectionStage`), `detail.rs` (`Detail`, `AlertKind`, `StackKind`), `classifier.rs` (error ⇒ verdict), `stream.rs` (`DpiProbeStream`).
+- `crates/dpi-core/src/net/` — `tcp.rs`, `tls.rs` (`TlsProfile`, cert verifier), `fingerprint/` (33 profiles: `shapes/`, `identity.rs`, `h2.rs`, `variant.rs`), `http.rs` (the h1/h2 sender with the fingerprint on it), `http_client.rs` (the control-plane GET: the public-IP echo and the release manifest), `ggc.rs` (GGC redirector mapping and placement), `connector.rs` (`DpiTlsConnector`), `ja3.rs`/`ja4.rs`, `pq_kx.rs`, `quic.rs` (the RFC 9000 Initial: header protection, the `CRYPTO` stream, the RFC 9001 §5.2 keys), `cert_compression.rs`, `hpke.rs`, `follow_up.rs`, `bind.rs`, `sysinfo/`, `netinfo.rs` (a re-export facade over the last three, nine consumers in the binary).
+- `crates/dpi-core/src/dns/` — `wire.rs` (RFC 1035), `udp.rs`, `doh.rs`, `dot.rs`, `socks.rs`, `resolve.rs`, `cymru.rs` (Team Cymru ASN/org over DoH TXT, plus `gather_node_facts` for GGC node resolution — keeping `net/` free of `dns/` imports).
 - `crates/dpi-core/src/probe/` — one module per test: `dns_avail.rs` (1), `domains.rs` (2), `tcp16.rs` (3), `whitelist.rs` (4), `telegram.rs` (5), `burst.rs` (6), `ggc_speed.rs` (8), and nothing else — the transport those tests drive lives in `net/` and `dns/`. `quic.rs` sits beside them as test 2's QUIC column: the probe's own Initial and the reply's classification, not a test of its own.
 - `crates/dpi-core/src/config.rs` — `AppConfig` (`config.yml` schema), `ConfigWarning`, embedded data lists.
 - `crates/dpi-detector/src/i18n/` — ONLY location for user-facing strings.
@@ -131,7 +131,7 @@ registry/env keys, `Detail` codes, raw error text appended after a localized lab
 - `crates/dpi-detector/src/args.rs` — `CliArgs` + runtime-built clap `Command` (localized help).
 - `crates/dpi-detector/src/state.rs` — what the interactive menu remembers between runs: `state.json` in the per-OS config dir, then `$PREFIX/etc` on Entware, then beside the binary. Written where a run starts — never on a quit, never by a non-interactive run; CLI flags outrank it, `config.yml` is the fallback.
 - `crates/dpi-core/src/classify/classifier.rs` — error ⇒ verdict decisions.
-- `data/config.yml` (443 lines) — shipped default runtime config, embedded via `include_str!`.
+- `data/config.yml` (466 lines) — shipped default runtime config, embedded via `include_str!`.
 - `data/domains.txt`, `data/burst-domains.txt`, `data/tcp16.json`, `data/whitelist_sni.txt`, `data/quic_unsupported.txt` — per-test target lists, all embedded; test 6 keeps its own on purpose, and `quic_unsupported.txt` names the hosts whose QUIC column test 2 does not probe (the cell prints `—` and the summary counts only the rest).
 - `README.md` — user manual (**Russian**), authoritative CLI reference. MUST update in the same commit as a CLI/`--json`/`Detail` change.
 - `Cargo.toml`, `rust-toolchain.toml`, `deny.toml`, `Cross.toml`, `.cargo/config.toml` — build, toolchain, supply-chain, cross-compile policy.

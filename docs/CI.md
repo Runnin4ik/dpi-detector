@@ -16,8 +16,9 @@ cargo clippy -p dpi-core --features live-network --all-targets --locked -- -D wa
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
 ```
 
-The fourth command is the one step that compiles the `live-network` test: the feature is
-off everywhere else, and this is the only place it is ever linted.
+The fourth command compiles and lints the `live-network` test without running it (the
+feature is off in the regular build/test/clippy steps; `release.yml`'s `verify` job runs
+the same step on the tagged commit).
 
 | Job | What it checks beyond that |
 | --- | --- |
@@ -40,10 +41,12 @@ a runner for the six-hour default.
    It is idempotent — a re-run finds the tag it made and carries on — and a tag already
    pointing at another commit stops the run instead of publishing over it. Everything
    downstream reads the tag from this job's output, so both events release the same way.
-2. **`verify`** — build, test and clippy with `-D warnings` on the tagged commit, the same
-   bar `check.yml` holds on a push. It exists because a tag pushed on its own matches
+2. **`verify`** — build, test, clippy with `-D warnings` (both the default feature set
+   and `dpi-core --features live-network`), `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`,
+   `cargo deny`, and `scripts/vendor-advisories.sh` on the tagged commit, holding the same
+   bar `check.yml` enforces on a push. It exists because a tag pushed on its own matches
    `branches: ['**']` nowhere: `check.yml` never runs for it, and without this job the
-   matrix would build and publish a commit no CI had compiled.
+   matrix would build and publish a commit no CI had checked.
 3. **`build`** — 11 targets: Windows (x86_64, win7), Linux musl (x86_64, arm64, armv7,
    mipsel, mips), macOS (intel, arm64), Android (arm64, armv7). Some rows build through
    `cross` in a container. Every row names its profile explicitly: `--profile
@@ -55,9 +58,9 @@ a runner for the six-hour default.
    overrides `rust-toolchain.toml`, so the rest of the matrix stays on 1.101.0). That
    date lives in four places — the win7 row's
    `cargo_args`, both MIPS rows' `cross_args`, and the
-   `rustup toolchain install` step — move them together. Every built binary is
-   smoke-tested by running it (`--version` and `--legend`); foreign architectures run
-   under `qemu-user`. The linux-x86_64 row additionally runs its artifact under
+   `rustup toolchain install` step — move them together. Every built binary (except the
+   two bionic Android rows, which have no runner sysroot) is smoke-tested by running it
+   (`--version` and `--legend`); foreign musl architectures run under `qemu-user`. The linux-x86_64 row additionally runs its artifact under
    `qemu-x86_64 -cpu Nehalem`, `-cpu SandyBridge` and `-cpu Haswell`: those three are
    the ISA levels the row is sold for, and a leak from the C compiler's default — the
    CPU probe itself is C, so it must run on the oldest of them — or from a
@@ -90,8 +93,9 @@ workflow runs on.
   android-arm64, android-armv7 — irreproducible), `advisories` (RustSec;
   `yanked = "deny"`, because a withdrawn release is not merely old), `bans`
   (`wildcards = "deny"`, with `allow-wildcard-paths` so the intra-workspace path
-  dependencies stay legal; `multiple-versions = "warn"`, because seven crates in the lock
-  legitimately ship two majors). One exception is documented in the file itself (the
+  dependencies stay legal; `multiple-versions = "warn"`, because several crates in the
+  lock legitimately appear at multiple major versions through third-party edges, such as
+  `windows-sys`). One exception is documented in the file itself (the
   `webpki-roots` data licence); the `advisories` ignore list is empty on purpose.
 - `scripts/vendor-advisories.sh` asks the RustSec database about the vendored crates by
   the published names and versions of the sources they carry: a `[patch.crates-io]` path

@@ -1,6 +1,6 @@
 //! Test 0: network and system - public IP, TTLB, ASN/org, system DNS, bypass tools.
 
-use crate::i18n::Messages;
+use crate::i18n::{Messages, sanitize_peer_text};
 use dpi_core::net::netinfo::{DnsSource, SystemDnsInfo, is_tun_name};
 use dpi_core::probe::domains::{FakeIpType, fake_ip_type};
 use std::collections::HashSet;
@@ -166,11 +166,13 @@ pub(crate) fn render_netinfo_panel(
         // Whether the address itself was measured is the field's own `Option`.
         match data.v4.as_ref() {
             Some(f) => {
+                let ip = f.ip.as_deref().map(sanitize_peer_text);
+                let subnet = f.subnet.as_deref().map(sanitize_peer_text);
                 lines.push(format!(
                     "IPv4: {}  {} {}  {} {}",
-                    family_val(f.ip.as_deref(), msg),
+                    family_val(ip.as_deref(), msg),
                     msg.subnet_label,
-                    family_val(f.subnet.as_deref(), msg),
+                    family_val(subnet.as_deref(), msg),
                     msg.ttlb_label,
                     ttlb_str(&f.ttlb, msg)
                 ));
@@ -179,11 +181,13 @@ pub(crate) fn render_netinfo_panel(
         }
         match data.v6.as_ref() {
             Some(f) => {
-                lines.push(format!("IPv6: {}", family_val(f.ip.as_deref(), msg)));
+                let ip = f.ip.as_deref().map(sanitize_peer_text);
+                let subnet = f.subnet.as_deref().map(sanitize_peer_text);
+                lines.push(format!("IPv6: {}", family_val(ip.as_deref(), msg)));
                 lines.push(format!(
                     "      {} {}  {} {}",
                     msg.subnet_label,
-                    family_val(f.subnet.as_deref(), msg),
+                    family_val(subnet.as_deref(), msg),
                     msg.ttlb_label,
                     ttlb_str(&f.ttlb, msg)
                 ));
@@ -194,14 +198,16 @@ pub(crate) fn render_netinfo_panel(
         // answer that carried no value (the org query returns the allocation
         // date as an empty name). Only the first is a timeout; the second falls
         // back like any other missing field, as it always did.
+        // Sanitize every peer-sourced Cymru TXT field before composing the rows.
+        let clean = |v: Option<&str>| v.map(sanitize_peer_text).filter(|s| !s.is_empty());
         let f4 = data.v4.as_ref();
         let f6 = data.v6.as_ref();
-        let org4 = f4.and_then(|f| f.org.as_deref()).filter(|s| !s.is_empty());
-        let asn4 = f4.and_then(|f| f.asn.as_deref()).filter(|s| !s.is_empty());
-        let cc4 = f4.and_then(|f| f.cc.as_deref()).filter(|s| !s.is_empty());
-        let org6 = f6.and_then(|f| f.org.as_deref()).filter(|s| !s.is_empty());
-        let asn6 = f6.and_then(|f| f.asn.as_deref()).filter(|s| !s.is_empty());
-        let cc6 = f6.and_then(|f| f.cc.as_deref()).filter(|s| !s.is_empty());
+        let org4 = clean(f4.and_then(|f| f.org.as_deref()));
+        let asn4 = clean(f4.and_then(|f| f.asn.as_deref()));
+        let cc4 = clean(f4.and_then(|f| f.cc.as_deref()));
+        let org6 = clean(f6.and_then(|f| f.org.as_deref()));
+        let asn6 = clean(f6.and_then(|f| f.asn.as_deref()));
+        let cc6 = clean(f6.and_then(|f| f.cc.as_deref()));
         let org_asn = |org: &str, asn: Option<&str>| match asn {
             Some(asn) => format!("{} (AS{})", org, asn),
             None => org.to_string(),
@@ -210,21 +216,21 @@ pub(crate) fn render_netinfo_panel(
         // one that was measured. Nothing measured at all is `None` — the red
         // label. That row used to be composed as `"timeout (AStimeout)"` and
         // printed cyan, because only a lone marker word was recognized.
-        let org_s = match (org4, org6) {
+        let org_s = match (org4.as_deref(), org6.as_deref()) {
             (Some(a), Some(b)) if a != b => Some(format!(
                 "{} {}, {} {}",
-                org_asn(a, asn4),
+                org_asn(a, asn4.as_deref()),
                 dim_val("(v4)"),
-                org_asn(b, asn6),
+                org_asn(b, asn6.as_deref()),
                 dim_val("(v6)")
             )),
-            _ => match org4.or(org6) {
-                Some(org) => Some(org_asn(org, asn4.or(asn6))),
-                None => asn4.or(asn6).map(|asn| format!("… (AS{})", asn)),
+            _ => match org4.as_deref().or(org6.as_deref()) {
+                Some(org) => Some(org_asn(org, asn4.as_deref().or(asn6.as_deref()))),
+                None => asn4.as_deref().or(asn6.as_deref()).map(|asn| format!("… (AS{})", asn)),
             },
         };
         lines.push(format!("{} {}", msg.org_label, family_val(org_s.as_deref(), msg)));
-        let loc = match (cc4, cc6) {
+        let loc = match (cc4.as_deref(), cc6.as_deref()) {
             (Some(a), Some(b)) if a != b => Some(format!(
                 "{} {} {}, {} {} {}",
                 geo_country_ascii(a).trim(),
@@ -234,7 +240,7 @@ pub(crate) fn render_netinfo_panel(
                 b,
                 dim_val("(v6)")
             )),
-            _ => cc4.or(cc6).map(|cc| format!("{} {}", geo_country_ascii(cc).trim(), cc)),
+            _ => cc4.as_deref().or(cc6.as_deref()).map(|cc| format!("{} {}", geo_country_ascii(cc).trim(), cc)),
         };
         lines.push(format!("{} {}", msg.location_label, family_val(loc.as_deref(), msg)));
     }
@@ -311,7 +317,7 @@ pub(crate) fn render_netinfo_panel(
     }
     if let Some(up) = dns_info.upstream.as_ref() {
         let label = dns_info.upstream_label.clone().unwrap_or_else(|| msg.router_resolver.to_string());
-        lines.push(format!("{}: {}", label, cyan_val(up)));
+        lines.push(format!("{}: {}", label, cyan_val(&sanitize_peer_text(up))));
     }
     let mut bypass: Vec<String> = bypass_tools.to_vec();
     if !bypass.is_empty() {
@@ -554,5 +560,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Team Cymru TXT fields (`subnet`, `org`, `asn`, `cc`) and the upstream
+    /// resolver description come from remote DNS answers: terminal escape
+    /// sequences in them must be stripped before rendering into the panel,
+    /// while the panel's own colour styling stays intact.
+    #[test]
+    fn cymru_peer_fields_lose_escapes_in_netinfo_panel() {
+        use crate::i18n::{Language, get_messages};
+        let data = NetInfoData {
+            v4: Some(NetFamilyInfo {
+                ip: Some("203.0.113.7".to_string()),
+                ttlb: NetTtlb::Ms(50),
+                subnet: Some("203.0.113.0/24\x1b]0;SUB\x07".to_string()),
+                org: Some("EVIL\x1b]0;PWNED\x07-ORG".to_string()),
+                asn: Some("65001\x1b[?1049h".to_string()),
+                cc: Some("US\x1b[2J".to_string()),
+            }),
+            v6: None,
+            empty: false,
+        };
+        let dns = SystemDnsInfo {
+            upstream: Some("203.0.113.1 (UP\x1b]8;;http://evil\x07STREAM)".to_string()),
+            ..Default::default()
+        };
+        let out = render_netinfo_panel(&data, &dns, &[], &get_messages(Language::En));
+        assert!(!out.contains("PWNED"), "OSC title payload stripped: {out:?}");
+        assert!(!out.contains("\x1b]"), "no OSC sequence survives: {out:?}");
+        assert!(!out.contains("\x1b[?1049h"), "no alt-screen CSI survives: {out:?}");
+        assert!(!out.contains("\x1b[2J"), "no erase-screen CSI survives: {out:?}");
+        assert!(!out.contains('\x07'), "no BEL survives: {out:?}");
+        assert!(out.contains("EVIL-ORG (AS65001)"), "clean org/asn preserved: {out}");
+        assert!(out.contains("203.0.113.0/24"), "clean subnet preserved: {out}");
+        assert!(out.contains("203.0.113.1 (UPSTREAM)"), "clean upstream preserved: {out}");
     }
 }

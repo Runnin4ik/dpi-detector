@@ -20,7 +20,7 @@
 # В конце печатает таблицу и складывает её в results.tsv рядом с JSON-ами.
 #
 # Использование:
-#   bench-strategies.sh [-s DIR] [-b PATH] [-d FILE] [-o DIR] [-w SEC]
+#   bench-strategies.sh [-s DIR] [-b PATH] [-d FILE] [-o DIR] [-w SEC] [-r N] [-T SEC]
 #
 #   -s DIR   каталог со стратегиями            (по умолчанию /opt/etc/nfqws2/strategies)
 #   -b PATH  бинарь детектора                  (по умолчанию /opt/bin/dpi-detector)
@@ -80,7 +80,7 @@ done
 
 [ -d "$STRAT_DIR" ] || { echo "нет каталога со стратегиями: $STRAT_DIR" >&2; exit 1; }
 [ -x "$BIN" ] || { echo "нет детектора: $BIN" >&2; exit 1; }
-[ -f "$DOMAINS" ] && [ ! -r "$DOMAINS" ] && { echo "нет файла доменов: $DOMAINS" >&2; exit 1; }
+[ -z "$DOMAINS" ] || { [ -f "$DOMAINS" ] && [ -r "$DOMAINS" ]; } || { echo "нет файла доменов: $DOMAINS" >&2; exit 1; }
 [ -f "$SERVICE" ] || { echo "нет службы nfqws2: $SERVICE" >&2; exit 1; }
 
 mkdir -p "$OUT" || exit 1
@@ -181,25 +181,29 @@ list_filters_left() {
 # JSON детектора напечатан с отступами, поэтому после двоеточия есть пробел.
 summarize() {
     json=$1
-    total=$(( $(grep -oE '"tls13":' "$json" | wc -l) * 3 ))
+    rows=$(grep -oE '"tls13":' "$json" | wc -l)
+    quic_rows=$(grep -oE '"quic":' "$json" | wc -l)
+    quic_skip=$(grep -oE '"quic":[[:space:]]*"quic_unsupported"' "$json" | wc -l)
+    total=$(( rows * 3 + quic_rows - quic_skip ))
     if [ "$total" -eq 0 ]; then
-        printf -- '-\t-\t-\t-\t-\tнет данных\n'
+        printf -- '-\t-\t-\t-\t-\t-\tнет данных\n'
         return
     fi
     http=$(grep -oE '"http":[[:space:]]*"ok"' "$json" | wc -l)
     tls12=$(grep -oE '"tls12":[[:space:]]*"ok"' "$json" | wc -l)
     tls13=$(grep -oE '"tls13":[[:space:]]*"ok"' "$json" | wc -l)
-    fails=$(grep -oE '"(http|tls12|tls13)":[[:space:]]*"[a-z_0-9]*"' "$json" |
+    quic=$(grep -oE '"quic":[[:space:]]*"quic_ok"' "$json" | wc -l)
+    fails=$(grep -oE '"(http|tls12|tls13|quic)":[[:space:]]*"[a-z_0-9]*"' "$json" |
         sed 's/.*"\([a-z_0-9]*\)"$/\1/' |
-        grep -v '^ok$' |
+        grep -Ev '^(ok|quic_ok|quic_unsupported)$' |
         sort | uniq -c | sort -rn | head -2 |
         awk '{printf "%s x%s ", $2, $1}')
     [ -n "$fails" ] || fails='-'
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(( http + tls12 + tls13 ))" "$total" "$http" "$tls12" "$tls13" "$fails"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(( http + tls12 + tls13 + quic ))" "$total" "$http" "$tls12" "$tls13" "$quic" "$fails"
 }
 
 : > "$OUT/results.tsv"
-printf 'стратегия\tзапуск\tсписков\tok\tвсего\thttp\ttls12\ttls13\tчем падало\n' > "$OUT/table.tsv"
+printf 'стратегия\tзапуск\tсписков\tok\tвсего\thttp\ttls12\ttls13\tquic\tчем падало\n' > "$OUT/table.tsv"
 
 for strategy in "$STRAT_DIR"/*.conf; do
     [ -f "$strategy" ] || continue
@@ -209,10 +213,14 @@ for strategy in "$STRAT_DIR"/*.conf; do
     patch_strategy "$strategy"
     if ! sh -n "$PATCHED" 2>/dev/null; then
         echo "патч сломал конфиг — стратегия пропущена"
-        printf '%s\tнет\t-\t-\t-\t-\t-\t-\tконфиг после правки невалиден\n' "$name" >> "$OUT/table.tsv"
+        printf '%s\tнет\t-\t-\t-\t-\t-\t-\t-\tконфиг после правки невалиден\n' "$name" >> "$OUT/table.tsv"
         continue
     fi
-    cp "$PATCHED" "$CONF"
+    if ! cp "$PATCHED" "$CONF"; then
+        echo "не удалось записать конфиг $CONF — стратегия пропущена"
+        printf '%s\tнет\t-\t-\t-\t-\t-\t-\t-\tне удалось записать конфиг\n' "$name" >> "$OUT/table.tsv"
+        continue
+    fi
     restart_service
 
     ready=no
@@ -228,7 +236,7 @@ for strategy in "$STRAT_DIR"/*.conf; do
 
     if [ "$ready" = no ]; then
         echo "не запустилась (нет очереди за ${WAIT}с)"
-        printf '%s\tнет\t-\t-\t-\t-\t-\t-\tслужба не поднялась\n' "$name" >> "$OUT/table.tsv"
+        printf '%s\tнет\t-\t-\t-\t-\t-\t-\t-\tслужба не поднялась\n' "$name" >> "$OUT/table.tsv"
         continue
     fi
 
@@ -258,7 +266,7 @@ for strategy in "$STRAT_DIR"/*.conf; do
 
     if [ -z "$best" ]; then
         echo "детектор не дал результатов (см. $name.1.err)"
-        printf '%s\tда\t%s\t-\t-\t-\t-\t-\tнет данных\n' "$name" "$left" >> "$OUT/table.tsv"
+        printf '%s\tда\t%s\t-\t-\t-\t-\t-\t-\tнет данных\n' "$name" "$left" >> "$OUT/table.tsv"
         continue
     fi
 
@@ -285,15 +293,15 @@ echo
 echo "================ результаты (ok — сколько проверок прошло) ================"
 awk -F'\t' '
     BEGIN {
-        printf "%-22s %-7s %-8s %-11s %-5s %-6s %-6s %s\n",
-               "стратегия", "запуск", "списков", "ok", "http", "tls12", "tls13", "чем падало"
-        printf "%-22s %-7s %-8s %-11s %-5s %-6s %-6s %s\n",
-               "----------------------", "-------", "--------", "-----------", "-----", "------", "------", "----------"
+        printf "%-22s %-7s %-8s %-11s %-5s %-6s %-6s %-5s %s\n",
+               "стратегия", "запуск", "списков", "ok", "http", "tls12", "tls13", "quic", "чем падало"
+        printf "%-22s %-7s %-8s %-11s %-5s %-6s %-6s %-5s %s\n",
+               "----------------------", "-------", "--------", "-----------", "-----", "------", "------", "-----", "----------"
     }
     NR == 1 { next }
     {
         score = ($4 == "-" || $5 == "-") ? "нет данных" : $4 "/" $5
-        printf "%-22s %-7s %-8s %-11s %-5s %-6s %-6s %s\n", $1, $2, $3, score, $6, $7, $8, $9
+        printf "%-22s %-7s %-8s %-11s %-5s %-6s %-6s %-5s %s\n", $1, $2, $3, score, $6, $7, $8, $9, $10
     }' "$OUT/table.sorted.tsv"
 
 best=$(tail -n +2 "$OUT/table.sorted.tsv" | awk -F'\t' '$4 != "-" {print $1; exit}')

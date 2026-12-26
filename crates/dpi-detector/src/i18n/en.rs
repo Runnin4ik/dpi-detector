@@ -38,7 +38,7 @@ pub(crate) fn messages() -> Messages {
         burst_settings_title: "Test 6 settings",
         burst_field_attempts: "Attempts per host",
         burst_field_timeout: "Timeout in seconds",
-        burst_field_gap: "Delay before requests",
+        burst_field_gap: "Delay between attempts",
         burst_gap_value: "{}ms",
         burst_field_domain: "Domain to test",
         burst_domain_placeholder: "Press → to start typing",
@@ -223,7 +223,7 @@ pub(crate) fn messages() -> Messages {
         ggc_scan_summary: "Walk {}: asked {}, nodes {}",
         ggc_scan_partial: "stopped at the time budget",
         invalid_concurrency_flag: "The --concurrency parameter must be an integer >= 1.",
-        tui_unavailable: "\r\nInteractive menu (TUI) is unavailable in this terminal [{}].\r\nRun diagnostics using command-line arguments:\r\n\x1b[36m  dpi-detector -t 1\x1b[0m       — DNS servers test\r\n\x1b[36m  dpi-detector -t 1,2,3\x1b[0m   — basic tests (DNS + sites + TCP16)\r\n\x1b[36m  dpi-detector -t 12345\x1b[0m   — all tests\r\n\x1b[36m  dpi-detector --help\x1b[0m     — full list of options\r\n\r\n",
+        tui_unavailable: "\r\nInteractive menu (TUI) is unavailable in this terminal [{}].\r\nRun diagnostics using command-line arguments:\r\n\x1b[36m  dpi-detector -t 1\x1b[0m         — DNS servers test\r\n\x1b[36m  dpi-detector -t 1,2,3\x1b[0m     — basic tests (DNS + sites + TCP16)\r\n\x1b[36m  dpi-detector -t 01234568\x1b[0m  — all tests\r\n\x1b[36m  dpi-detector --help\x1b[0m       — full list of options\r\n\r\n",
 
         unavailable_ascii: "unavailable",
         proxy_in_use: "Proxy in use",

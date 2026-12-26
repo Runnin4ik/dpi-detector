@@ -111,7 +111,7 @@ jobs:
           # quotes as a mistaken non-expansion (SC2016), and this is a sed pattern
           # matching a literal `${`.
           check_installer_version install.sh 's/^  VERSION="[$]{DPI_VERSION:-\([^}]*\)}"$/\1/p'
-          check_installer_version install.ps1 's/^.*else { "\(.*\)" }$/\1/p'
+          check_installer_version install.ps1 's/^[$]version = if ([$]env:DPI_VERSION) { [$]env:DPI_VERSION } else { "\([^"]*\)" }$/\1/p'
           echo "Release version OK: both installers install ${tag}"
 
   # The two third-party actions below are pinned by commit: a tag can be moved to
@@ -119,9 +119,9 @@ jobs:
   # `actions/*` ones stay on their major tags, as in `check.yml`.
   # The tag is cut from a commit `check.yml` tested on push — unless the tag was
   # pushed on its own: a tag matches `branches: ['**']` nowhere, so no job ever
-  # compiled the commit this release is built from. `check.yml`'s own comment
-  # already records that `release.yml` runs no tests; this job is that gate, and
-  # it holds the same bar: build, test and clippy with `-D warnings`.
+  # compiled the commit this release is built from. This job is that gate, and it
+  # holds the same bar as `check.yml`: build, test, clippy (including the
+  # `live-network` test), doc links, and the supply-chain / vendor-advisory checks.
   verify:
     name: Test & lint (the tagged commit)
     runs-on: ubuntu-26.04
@@ -153,6 +153,29 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Lint the live-network test without running it
+        run: cargo clippy -p dpi-core --features live-network --all-targets --locked -- -D warnings
+
+      - name: Doc links
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
+
+      - name: Cache cargo-deny
+        id: deny-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-${{ runner.os }}-0.20.2
+
+      - name: Install cargo-deny
+        if: steps.deny-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --version 0.20.2 cargo-deny
+
+      - name: Check licences, sources, advisories and bans
+        run: cargo deny --locked check bans licenses sources advisories
+
+      - name: Check the vendored crates against the advisory database
+        run: bash scripts/vendor-advisories.sh
 
   build:
     name: Build ${{ matrix.name }}

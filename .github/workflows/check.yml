@@ -88,11 +88,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # The `live-network` test is compiled by no other step: the run above cannot
-      # see it (the feature is off there), and `release.yml`'s `verify` job runs
-      # the same default set with the feature off as well. Without this, a
-      # signature change in `dns/doh.rs` would surface the day
-      # someone runs the test against the real `dns.google`. `--no-run` builds the
+      # The `live-network` test is compiled nowhere in the default matrix above
+      # (the feature is off there; `release.yml`'s `verify` job mirrors this step
+      # on tag builds). Without this, a signature change in `dns/doh.rs` would
+      # surface the day someone runs the test against the real `dns.google`. `--no-run` builds the
       # harness and stops short of dialling anything, so this step needs no egress
       # either.
       #
@@ -285,7 +284,12 @@ jobs:
           rm -rf target/install-busybox
           fixture=target/install-busybox/releases/latest/download
           mkdir -p "$fixture"
-          printf '#!/bin/sh\necho "dpi-detector 5.0.0-alpha.21"\n' > "$fixture/dpi-detector-linux-x86_64"
+          ver=$(target/debug/dpi-detector --version | awk '{print $NF}')
+          if [ -z "$ver" ]; then
+            echo "the dev binary printed no version"
+            exit 1
+          fi
+          printf '#!/bin/sh\necho "dpi-detector %s"\n' "$ver" > "$fixture/dpi-detector-linux-x86_64"
           chmod +x "$fixture/dpi-detector-linux-x86_64"
           (cd "$fixture" && sha256sum dpi-detector-linux-x86_64 > SHA256SUMS.txt)
           python3 -m http.server 8931 --directory target/install-busybox \
@@ -431,9 +435,9 @@ jobs:
         run: cargo test --workspace --locked
 
       # No `--all-features` here either, for the reason the linux step records: the
-      # only feature it would add is the vendored provider's `logging`. The
-      # `live-network` code is feature-gated and platform-independent, and the linux
-      # job lints it with `-D warnings` in a step of its own.
+      # only non-default feature in the workspace is `live-network`, which is
+      # platform-independent and linted with `-D warnings` by the linux job in a
+      # step of its own.
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

@@ -385,6 +385,10 @@ download_file() {
   _dest="$2"
   # Seconds for one attempt, the binary's unless the caller says otherwise.
   _max="${3:-120}"
+  # Strict TLS mode ("1"): never fall back to `curl -k` or unverified HTTPS
+  # (BusyBox wget). Used by `fetch_manifest` so a MITM on `SHA256SUMS.txt`
+  # cannot forge a checksum for a tampered binary.
+  _strict="${4:-0}"
   # The watchdog's budget for this attempt: the tool's own flags are expected to
   # end it sooner, and the slack is for starting the tool and closing the file.
   DOWNLOAD_BUDGET=$((_max + 3))
@@ -393,7 +397,8 @@ download_file() {
   # curl: --connect-timeout/--max-time are understood by every curl; the second
   # attempt drops the certificate check for boxes with no CA bundle, and is
   # skipped when the first one was answered — a server that answered does not
-  # need to be asked again without the certificate check.
+  # need to be asked again without the certificate check — or when strict TLS
+  # was requested (`fetch_manifest`).
   try_download curl -fsSL --connect-timeout 4 --max-time "$_max" "$_url" -o "$_dest" 2>/dev/null && [ -s "$_dest" ] && return 0
   [ "$DOWNLOAD_STATUS" -eq 2 ] && return 2
   # curl's own status says which failure this was, and one of them makes the
@@ -408,7 +413,13 @@ download_file() {
   case "$DOWNLOAD_EXIT" in
     6|7) return 1 ;;
   esac
-  if [ "$DOWNLOAD_EXIT" != "28" ]; then
+  if [ "$_strict" = "1" ]; then
+    # Never downgrade a strict TLS download to `curl -k`, and do not fall through
+    # to wget when curl already rejected the peer's TLS handshake/certificate.
+    case "$DOWNLOAD_EXIT" in
+      35|51|58|60|77|83|90|91) return 1 ;;
+    esac
+  elif [ "$DOWNLOAD_EXIT" != "28" ]; then
     try_download curl -kfsSL --connect-timeout 4 --max-time "$_max" "$_url" -o "$_dest" 2>/dev/null && [ -s "$_dest" ] && return 0
     [ "$DOWNLOAD_STATUS" -eq 2 ] && return 2
   fi
@@ -436,9 +447,13 @@ download_file() {
   # same tool at the same address with a wider timeout and no certificate flag
   # between them, so it can only repeat the answer — at up to 120 s per retry.
   # BusyBox wget exits 1 for everything, unknown options included, and that is
-  # the case this form exists for: it gets its turn.
+  # the case this form exists for: it gets its turn (except on strict HTTPS,
+  # because BusyBox wget does not verify TLS certificates).
   case "$DOWNLOAD_EXIT" in
     4|5) return 1 ;;
+  esac
+  case "$_strict:$_url" in
+    1:https://*) return 1 ;;
   esac
   try_download wget -q -T "$_max" -O "$_dest" "$_url" 2>/dev/null && [ -s "$_dest" ] && return 0
   [ "$DOWNLOAD_STATUS" -eq 2 ] && return 2
@@ -474,9 +489,12 @@ build_url_list() {
   _file="$1"
   _list=""
   if [ -n "${DPI_MIRRORS:-}" ]; then
+    _restore_glob=""
+    case "$-" in *f*) ;; *) set -f; _restore_glob="1" ;; esac
     for _m in $DPI_MIRRORS; do
       _list="${_list} ${_m%/}/${_file}"
     done
+    [ -z "$_restore_glob" ] || set +f
   fi
 
   _gh=$(release_url "$_file")
@@ -507,7 +525,7 @@ fetch_manifest() {
   [ -z "$MANIFEST_STATE" ] || return 0
   _url=$(release_url "SHA256SUMS.txt")
   _rc=0
-  download_file "$_url" "$MANIFEST_FILE" "$MANIFEST_MAX_TIME" || _rc=$?
+  download_file "$_url" "$MANIFEST_FILE" "$MANIFEST_MAX_TIME" 1 || _rc=$?
   if [ "$_rc" -eq 0 ] && [ -s "$MANIFEST_FILE" ]; then
     MANIFEST_STATE="ok"
     return 0
@@ -598,10 +616,13 @@ RACE_MIRROR_KB=5120      # per-mirror share: the standard MIPS build is ~4.6 MB
 race_download() {
   _tgt="$1"
   _urls=$(build_url_list "$_tgt")
+  _restore_glob=""
+  case "$-" in *f*) ;; *) set -f; _restore_glob="1" ;; esac
   _n=0
   for _url in $_urls; do
     _n=$((_n + 1))
   done
+  [ -z "$_restore_glob" ] || set +f
 
   _need=$((_n * RACE_MIRROR_KB))
   [ "$_need" -ge "$RACE_MIN_KB" ] || _need="$RACE_MIN_KB"
@@ -623,12 +644,15 @@ race_download() {
 
   RACE_PIDS=""
   _i=0
+  _restore_glob=""
+  case "$-" in *f*) ;; *) set -f; _restore_glob="1" ;; esac
   for _url in $_urls; do
     _i=$((_i + 1))
     _part="${RACE_DIR}/part.${_i}"
     _flag="${RACE_DIR}/flag.${_i}"
     _done="${RACE_DIR}/done.${_i}"
     (
+      [ -z "$_restore_glob" ] || set +f
       # A stopped worker has to stop its own download: the signal reaches this
       # subshell, not the curl/wget it is waiting for (see `run_downloader`).
       trap 'stop_downloader; exit 0' INT TERM HUP
@@ -639,6 +663,7 @@ race_download() {
     ) &
     RACE_PIDS="${RACE_PIDS} $!"
   done
+  [ -z "$_restore_glob" ] || set +f
   echo "Racing ${_n} mirrors for ${_tgt}..."
 
   _winner=""
@@ -729,11 +754,14 @@ try_download_and_verify() {
   fi
 
   _urls=$(build_url_list "$_tgt")
+  _restore_glob=""
+  case "$-" in *f*) ;; *) set -f; _restore_glob="1" ;; esac
   for _url in $_urls; do
     echo "Fetching from: ${_url} ..."
     rm -f "$TMP_FILE" 2>/dev/null || true
     if download_file "$_url" "$TMP_FILE" && [ -s "$TMP_FILE" ]; then
       if verify_checksum "$_tgt" && run_candidate; then
+        [ -z "$_restore_glob" ] || set +f
         return 0
       fi
       rm -f "$TMP_FILE" 2>/dev/null || true
@@ -741,6 +769,7 @@ try_download_and_verify() {
       rm -f "$TMP_FILE" 2>/dev/null || true
     fi
   done
+  [ -z "$_restore_glob" ] || set +f
   return 1
 }
 

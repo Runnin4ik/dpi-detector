@@ -84,9 +84,10 @@ Deviations from the plan, recorded deliberately:
   five were read only by the coverage test. The test itself was dropped: four
   literals in four languages will not compile anyway if a field is forgotten.
 * **P7 does not reduce panics to zero**: 11 `unwrap`/`expect` remain outside tests,
-  each with a written reason why it is impossible (the TLS provider, a constant
-  HTTP request, the fingerprint spec table, `serde_yaml` on an empty mapping, an
-  example utility).
+  each with a written reason why it is impossible (at P7: the TLS provider, a
+  constant HTTP request, the fingerprint spec table, the YAML parser on an empty
+  mapping — since migrated from `serde_yaml` to `serde-saphyr` — and an example
+  utility).
 * **P4 decomposed differently from the plan**: instead of `sysinfo/{os,bypass}.rs`,
   `net/public_ip.rs` and `net/sysinfo/mod.rs` also appeared.
 
@@ -132,12 +133,12 @@ Re-checked on the tree rather than read off the phase log:
   depends on the screens that draw with it (`screens → views → tui`).
 
 The layer-crossing imports `dns/` makes are all on the allowed side:
-`crate::net::{bind,fingerprint,http,tcp,tls}` and the leaf `crate::classify`.
+`crate::net::{bind,fingerprint,ggc,http,tcp,tls}` and the leaf `crate::classify`.
 The goal is an acyclic graph:
 
 ```
 classify  ←  net  ←  dns  ←  probe
-   (leaf: stages and verdicts)  (7 diagnostic tests)
+   (leaf: stages and verdicts)  (tests 1–6 and 8, plus quic.rs)
 config, profile, i18n — read by every layer above them, never reading back;
   `config`'s one exception is the `clamp` validation named above
 the binary: screens → views → tui, and presentation only — no probing
@@ -184,9 +185,9 @@ protection against recurrence:
 * Protection: `unreachable_pub` is enforced from the workspace lint table
   (`Cargo.toml`, `[workspace.lints.rust]`), which `dpi-core` opts into with
   `[lints] workspace = true`; work through the output so the surface does not
-  creep again. The binary crate carries a dated local `allow` for it until the
-  `pub` → `pub(crate)` sweep over `dpi-detector` lands — its modules are private,
-  so the lint fires on every `pub` item there.
+  creep again. The binary crate (`crates/dpi-detector/Cargo.toml`) repeats the
+  table locally (Cargo rejects local entries beside `lints.workspace = true`)
+  and enforces both `unreachable_pub = "warn"` and `dead_code_pub_in_binary = "warn"`.
 
 ### P2 — Test 1 moves from `dns/` to `probe/` ✅ (`50afd0e`)
 

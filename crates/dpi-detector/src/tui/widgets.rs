@@ -43,7 +43,7 @@ pub(crate) fn asc_with(s: &str, ascii: bool) -> String {
             '•' | '╌' | '–' | '—' | '·' => out.push('-'),
             '◉' | '●' => out.push_str("(x)"),
             '○' => out.push_str("( )"),
-            '√' => out.push('√'),
+            '√' => out.push('x'),
             '↑' => out.push('^'),
             '↓' => out.push('v'),
             '←' => out.push('<'),
@@ -228,22 +228,13 @@ pub(crate) fn status_color(s: DpiStatus) -> Color {
 
 pub(crate) fn strip_ansi_len(s: &str) -> usize {
     let mut count = 0;
-    let mut in_escape = false;
-    for c in s.chars() {
-        if c == '\x1b' {
-            in_escape = true;
-        } else if in_escape {
-            if c == 'm' {
-                in_escape = false;
-            }
-        } else {
-            count += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        }
-    }
+    crate::tui::backend::for_each_plain_char(s, |c| {
+        count += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+    });
     count
 }
 
-/// One element of a styled string: an SGR escape run, or a visible character
+/// One element of a styled string: an escape run, or a visible character
 /// with its terminal cell width.
 enum AnsiTok {
     Esc(String),
@@ -252,15 +243,49 @@ enum AnsiTok {
 
 fn ansi_tokens(s: &str) -> Vec<AnsiTok> {
     let mut out = Vec::new();
-    let mut chars = s.chars();
+    let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             let mut esc = String::from(c);
-            for c2 in chars.by_ref() {
-                esc.push(c2);
-                if c2.is_ascii_alphabetic() {
-                    break;
+            match chars.peek().copied() {
+                Some('[') => {
+                    if let Some(ch) = chars.next() {
+                        esc.push(ch);
+                    }
+                    while let Some(&n) = chars.peek() {
+                        if n == '\x1b' {
+                            break;
+                        }
+                        chars.next();
+                        esc.push(n);
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            break;
+                        }
+                    }
                 }
+                Some(']') => {
+                    if let Some(ch) = chars.next() {
+                        esc.push(ch);
+                    }
+                    while let Some(n) = chars.next() {
+                        esc.push(n);
+                        if n == '\x07' || n == '\u{9c}' {
+                            break;
+                        }
+                        if n == '\x1b' && chars.peek() == Some(&'\\') {
+                            if let Some(bs) = chars.next() {
+                                esc.push(bs);
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    if let Some(ch) = chars.next() {
+                        esc.push(ch);
+                    }
+                }
+                None => {}
             }
             out.push(AnsiTok::Esc(esc));
         } else {
@@ -604,7 +629,7 @@ mod tests {
         // Passthrough when ASCII mode is off.
         assert_eq!(asc_with("✓ • ►", false), "✓ • ►");
         // Width-1 swaps stay exact; [OK]/-> widen and must precede padding.
-        assert_eq!(asc_with("[√] ● ○", true), "[√] (x) ( )");
+        assert_eq!(asc_with("[√] ● ○", true), "[x] (x) ( )");
         assert_eq!(asc_with("↑↓ ←→", true), "^v <->");
         assert_eq!(asc_with("✓ done", true), "[OK] done");
         assert_eq!(asc_with("⚠ ≈ × — – ·", true), "! ~ x - - -");
@@ -668,5 +693,16 @@ mod tests {
         assert!(ts.contains("AS12345"), "cell content preserved");
         assert!(ts.contains("OK"), "cell content preserved");
         assert!(ts.contains("\x1b[33mAS12345\x1b[0m"), "inline ANSI color preserved");
+    }
+
+    /// `strip_ansi_len` used to exit escape mode only on `'m'`, so any non-SGR
+    /// CSI (`\x1b[K`, `\x1b[2J`, `\x1b[5~`) or OSC (`\x1b]0;...\x07`,
+    /// `\x1b]8;;...\x1b\\`) swallowed the width of all text after it.
+    #[test]
+    fn strip_ansi_len_ignores_non_sgr_csi_and_osc() {
+        assert_eq!(strip_ansi_len("\x1b[2J\x1b[Hhello\x1b[K"), 5);
+        assert_eq!(strip_ansi_len("\x1b[1@ab\x1b[5~cd"), 4);
+        assert_eq!(strip_ansi_len("\x1b]0;Title\x07hello"), 5);
+        assert_eq!(strip_ansi_len("\x1b]8;;https://example.com\x1b\\中文\x1b]8;;\x1b\\"), 4);
     }
 }

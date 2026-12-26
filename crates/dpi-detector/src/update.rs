@@ -18,7 +18,11 @@ pub(crate) struct ReleaseInfo {
 /// `-beta.1`, `-rc.2`). It selects the update channel: a prerelease build is
 /// offered every published release, a stable build only stable ones.
 fn is_prerelease(v: &str) -> bool {
-    v.trim().trim_start_matches(['v', 'V']).contains('-')
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    // Build metadata (`+...`) may contain hyphens (e.g. `5.0.0+build-1`) and
+    // is not a prerelease marker per SemVer 2.0.
+    let without_build = clean.split('+').next().unwrap_or("");
+    without_build.contains('-')
 }
 
 /// Prerelease identifier. Per semver a numeric identifier ranks below an
@@ -55,6 +59,9 @@ impl Ver {
                 return None;
             }
             parts.push(digits.parse::<u64>().ok()?);
+        }
+        if parts.len() > 3 {
+            return None;
         }
         while parts.len() < 3 {
             parts.push(0);
@@ -163,7 +170,8 @@ pub(crate) fn version_badge_lang(latest: Option<&ReleaseInfo>, lang: Language) -
     match latest {
         None => msg.update_failed.to_string(),
         Some(info) if !info.version.is_empty() && is_newer(&info.version, CURRENT_VERSION) => {
-            msg.update_available.replacen("{}", &info.version, 1)
+            let safe = crate::i18n::sanitize_peer_text(&info.version);
+            msg.update_available.replacen("{}", &safe, 1)
         }
         _ => msg.update_current.to_string(),
     }
@@ -191,8 +199,21 @@ mod tests {
         assert!(is_prerelease("5.0.0-alpha.8"));
         assert!(is_prerelease("v5.0.0-beta.1"));
         assert!(is_prerelease("6.0.0-rc.2"));
+        assert!(is_prerelease("5.0.0-rc.1+build-2"));
         assert!(!is_prerelease("5.0.0"));
         assert!(!is_prerelease("v4.2.4"));
+        // SemVer 2.0: a hyphen inside `+build` metadata is not a prerelease.
+        assert!(!is_prerelease("5.0.0+build-1"));
+        assert!(!is_prerelease("v5.0.0+2026-01-01.sha-abc"));
+    }
+
+    #[test]
+    fn test_ver_parse_rejects_fourth_numeric_segment() {
+        assert!(Ver::parse("1.2.3.4").is_none());
+        assert!(Ver::parse("v1.2.3.4-alpha.1").is_none());
+        assert!(!is_newer("9.9.9.1", "4.1.0"));
+        assert!(Ver::parse("1.2.3+build.4").is_some());
+        assert!(Ver::parse("1.2.3-alpha.1.2").is_some());
     }
 
     #[test]
@@ -242,5 +263,10 @@ mod tests {
         assert!(version_badge_lang(Some(&info), ru).starts_with("↑"));
         let same = ReleaseInfo { version: CURRENT_VERSION.into() };
         assert_eq!(version_badge_lang(Some(&same), ru), "✓ Актуальная версия");
+        let poisoned = ReleaseInfo { version: "9.9.9-\x1b]0;PWNED\x07rc.1".into() };
+        let badge = version_badge_lang(Some(&poisoned), Language::En);
+        assert!(!badge.contains("PWNED"), "OSC title stripped: {badge:?}");
+        assert!(!badge.contains('\x1b'), "no ESC survives: {badge:?}");
+        assert!(badge.contains("9.9.9-rc.1"), "clean version preserved: {badge:?}");
     }
 }
