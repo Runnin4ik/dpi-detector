@@ -145,6 +145,112 @@ fn current_badge(_initial: &str, latest_slot: &VersionSlot, lang: Language) -> S
     }
 }
 
+const MENU_FIXED_ROWS: usize = 7;
+
+fn step_index(idx: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        (idx + 1) % len
+    } else {
+        (idx + len - 1) % len
+    }
+}
+
+struct MenuState {
+    current_lang: Language,
+    msg: Messages,
+    ip_version: String,
+    presets: Vec<usize>,
+    conc_idx: usize,
+    fp_idx: usize,
+    ifaces: Vec<dpi_core::net::bind::BindTarget>,
+    iface_idx: usize,
+    v6_supported: bool,
+    timeout: f64,
+    preset_idx: usize,
+    selected_tests: HashSet<char>,
+}
+
+impl MenuState {
+    /// Steps the setting on `cursor` forward (`Right`/Space) or backward
+    /// (`Left`), or toggles the test checkbox when `cursor` is on a test row.
+    fn step_row(&mut self, cursor: usize, test_options: &[(char, &str)], forward: bool) {
+        match cursor {
+            0 => {
+                let all = Language::ALL;
+                let cur_idx = all.iter().position(|&l| l == self.current_lang).unwrap_or(0);
+                self.current_lang = all[step_index(cur_idx, all.len(), forward)];
+                self.msg = get_messages(self.current_lang);
+            }
+            1 => {
+                self.iface_idx = step_index(self.iface_idx, self.ifaces.len() + 1, forward);
+            }
+            2 => {
+                if self.v6_supported {
+                    self.ip_version = if self.ip_version == "ipv4" {
+                        "ipv6".to_string()
+                    } else {
+                        "ipv4".to_string()
+                    };
+                }
+            }
+            3 => {
+                self.conc_idx = step_index(self.conc_idx, self.presets.len(), forward);
+            }
+            4 => {
+                self.fp_idx = step_index(self.fp_idx, TlsFingerprint::ALL.len(), forward);
+            }
+            5 => {
+                self.timeout = if forward {
+                    (self.timeout + 1.0).min(TIMEOUT_MAX_SECS)
+                } else {
+                    (self.timeout - 1.0).max(TIMEOUT_MIN_SECS)
+                };
+            }
+            6 => {
+                let all = dpi_core::config::DomainPreset::ALL;
+                self.preset_idx = step_index(self.preset_idx, all.len(), forward);
+            }
+            _ => {
+                if let Some(t_idx) = cursor.checked_sub(MENU_FIXED_ROWS)
+                    && let Some(&(digit, _)) = test_options.get(t_idx)
+                {
+                    toggle_test(&mut self.selected_tests, digit);
+                }
+            }
+        }
+    }
+
+    fn iface_label(&self) -> String {
+        self.iface_idx
+            .checked_sub(1)
+            .and_then(|pos| self.ifaces.get(pos))
+            .map_or_else(
+                || self.msg.menu_interface_auto.to_string(),
+                |target| target.label.clone(),
+            )
+    }
+
+    fn to_selection(&self) -> MenuSelection {
+        MenuSelection {
+            selected_tests: sorted_selection(&self.selected_tests),
+            ip_version: self.ip_version.clone(),
+            concurrency: self.presets[self.conc_idx],
+            timeout: self.timeout,
+            language: self.current_lang,
+            tls_fingerprint: TlsFingerprint::ALL[self.fp_idx],
+            interface: self
+                .iface_idx
+                .checked_sub(1)
+                .and_then(|pos| self.ifaces.get(pos))
+                .map(|target| target.name.clone()),
+            preset: dpi_core::config::DomainPreset::ALL[self.preset_idx],
+        }
+    }
+}
+
 async fn run_menu_loop(
     initial_lang: Language,
     profile: RegionProfile,
@@ -155,8 +261,6 @@ async fn run_menu_loop(
     latest_slot: &VersionSlot,
 ) -> MenuResult {
     let mut cursor = 0usize;
-    let mut current_lang = initial_lang;
-    let mut msg = get_messages(current_lang);
     let mut ip_version = cfg.ip_version.clone();
     if ip_version != "ipv4" && ip_version != "ipv6" {
         ip_version = "ipv4".to_string();
@@ -182,7 +286,7 @@ async fn run_menu_loop(
         .as_deref()
         .and_then(TlsFingerprint::parse)
         .unwrap_or_else(|| TlsFingerprint::from_config(cfg));
-    let mut fp_idx = TlsFingerprint::ALL.iter().position(|&f| f == fp_start).unwrap_or(0);
+    let fp_idx = TlsFingerprint::ALL.iter().position(|&f| f == fp_start).unwrap_or(0);
     // Interfaces a probe can actually leave through, and index 0 for the routing
     // table — the answer every run gave before this row existed. The list is read
     // once: it cannot change while the menu is open in any way that matters, and
@@ -191,7 +295,7 @@ async fn run_menu_loop(
         .iter()
         .filter_map(|i| dpi_core::net::bind::resolve(&i.name))
         .collect();
-    let mut iface_idx = dpi_core::net::bind::target()
+    let iface_idx = dpi_core::net::bind::target()
         .and_then(|t| {
             ifaces
                 .iter()
@@ -199,16 +303,15 @@ async fn run_menu_loop(
                 .map(|pos| pos + 1)
         })
         .unwrap_or(0);
-    let v6_supported = ipv6_supported();
     // The menu's last timeout, else the configured one, kept inside the row's
     // range: a config or a hand-edited state file must not put the row outside
     // what the arrows can step through.
-    let mut timeout = saved.timeout().unwrap_or(cfg.timeout).clamp(TIMEOUT_MIN_SECS, TIMEOUT_MAX_SECS);
+    let timeout = saved.timeout().unwrap_or(cfg.timeout).clamp(TIMEOUT_MIN_SECS, TIMEOUT_MAX_SECS);
     // The saved preset when there is one, else the default list: the menu is the
     // last place the user chose it, and `--preset` is what a run outside the menu
     // takes. A hand-edited state file cannot name a list that does not exist —
     // `SavedState::preset` drops a token the enum does not parse.
-    let mut preset_idx = saved
+    let preset_idx = saved
         .preset()
         .and_then(|preset| dpi_core::config::DomainPreset::ALL.iter().position(|&p| p == preset))
         .unwrap_or(0);
@@ -216,8 +319,23 @@ async fn run_menu_loop(
     // What the run was asked for: the flag or the menu's last selection, already
     // resolved by `main.rs` — a `--domain` run must not be re-ticked from the
     // file, so this is the resolved string and not the raw state.
-    let mut selected_tests: HashSet<char> =
+    let selected_tests: HashSet<char> =
         tests_start.chars().filter(|c| ('0'..='7').contains(c)).collect();
+
+    let mut state = MenuState {
+        current_lang: initial_lang,
+        msg: get_messages(initial_lang),
+        ip_version,
+        presets,
+        conc_idx,
+        fp_idx,
+        ifaces,
+        iface_idx,
+        v6_supported: ipv6_supported(),
+        timeout,
+        preset_idx,
+        selected_tests,
+    };
 
     // Paint state: a full clear+redraw several times a second flickers, so
     // repaint only on the first paint, a keypress, or a badge/row change.
@@ -234,30 +352,26 @@ async fn run_menu_loop(
     let mut notice: Option<String> = None;
     let mut reader = EventStream::new();
     loop {
-        let offset = 7;
-        let test_options = get_test_options(&msg);
-        let total_rows = offset + test_options.len();
+        let test_options = get_test_options(&state.msg);
+        let total_rows = MENU_FIXED_ROWS + test_options.len();
 
         // Re-resolve every iteration, repaint only on change.
-        let live_badge = current_badge(badge, latest_slot, current_lang);
+        let live_badge = current_badge(badge, latest_slot, state.current_lang);
         if dirty || live_badge != last_badge {
             draw_menu(
                 cursor,
-                current_lang,
-                &ip_version,
-                presets[conc_idx],
-                timeout,
-                dpi_core::config::DomainPreset::ALL[preset_idx],
-                &presets,
-                TlsFingerprint::ALL[fp_idx],
-                v6_supported,
+                state.current_lang,
+                &state.ip_version,
+                state.presets[state.conc_idx],
+                state.timeout,
+                dpi_core::config::DomainPreset::ALL[state.preset_idx],
+                &state.presets,
+                TlsFingerprint::ALL[state.fp_idx],
+                state.v6_supported,
                 &test_options,
-                &selected_tests,
-                &msg,
-                iface_idx
-                    .checked_sub(1)
-                    .and_then(|pos| ifaces.get(pos))
-                    .map_or_else(|| msg.menu_interface_auto.to_string(), |target| target.label.clone()),
+                &state.selected_tests,
+                &state.msg,
+                state.iface_label(),
                 profile,
                 &live_badge,
                 notice.as_deref(),
@@ -325,109 +439,26 @@ async fn run_menu_loop(
                 | KeyCode::Char('H')
                 | KeyCode::Char('-')
                 | KeyCode::Char('<') => {
-                    if cursor == 0 {
-                        let all = Language::ALL;
-                        let cur_idx = all.iter().position(|&l| l == current_lang).unwrap_or(0);
-                        let next_idx = (cur_idx + all.len() - 1) % all.len();
-                        current_lang = all[next_idx];
-                        msg = get_messages(current_lang);
-                    } else if cursor == 1 {
-                        let slots = ifaces.len() + 1;
-                        iface_idx = (iface_idx + slots - 1) % slots;
-                    } else if cursor == 2 {
-                        if v6_supported {
-                            ip_version = if ip_version == "ipv4" { "ipv6".to_string() } else { "ipv4".to_string() };
-                        }
-                    } else if cursor == 3 {
-                        conc_idx = (conc_idx + presets.len() - 1) % presets.len();
-                    } else if cursor == 4 {
-                        fp_idx = (fp_idx + TlsFingerprint::ALL.len() - 1) % TlsFingerprint::ALL.len();
-                    } else if cursor == 5 {
-                        timeout = (timeout - 1.0).max(TIMEOUT_MIN_SECS);
-                    } else if cursor == 6 {
-                        let all = dpi_core::config::DomainPreset::ALL;
-                        preset_idx = (preset_idx + all.len() - 1) % all.len();
-                    } else if cursor >= offset {
-                        let t_idx = cursor - offset;
-                        if t_idx < test_options.len() {
-                            toggle_test(&mut selected_tests, test_options[t_idx].0);
-                        }
-                    }
+                    state.step_row(cursor, &test_options, false);
                 }
 
-                // Navigation: RIGHT / NEXT (Arrows, WASD, Vim, '+')
+                // Navigation: RIGHT / NEXT (Arrows, WASD, Vim, '+') or toggle (Space / 'x')
                 KeyCode::Right
                 | KeyCode::Char('d')
                 | KeyCode::Char('D')
                 | KeyCode::Char('l')
                 | KeyCode::Char('L')
                 | KeyCode::Char('+')
-                | KeyCode::Char('>') => {
-                    if cursor == 0 {
-                        let all = Language::ALL;
-                        let cur_idx = all.iter().position(|&l| l == current_lang).unwrap_or(0);
-                        let next_idx = (cur_idx + 1) % all.len();
-                        current_lang = all[next_idx];
-                        msg = get_messages(current_lang);
-                    } else if cursor == 1 {
-                        iface_idx = (iface_idx + 1) % (ifaces.len() + 1);
-                    } else if cursor == 2 {
-                        if v6_supported {
-                            ip_version = if ip_version == "ipv4" { "ipv6".to_string() } else { "ipv4".to_string() };
-                        }
-                    } else if cursor == 3 {
-                        conc_idx = (conc_idx + 1) % presets.len();
-                    } else if cursor == 4 {
-                        fp_idx = (fp_idx + 1) % TlsFingerprint::ALL.len();
-                    } else if cursor == 5 {
-                        timeout = (timeout + 1.0).min(TIMEOUT_MAX_SECS);
-                    } else if cursor == 6 {
-                        let all = dpi_core::config::DomainPreset::ALL;
-                        preset_idx = (preset_idx + 1) % all.len();
-                    } else if cursor >= offset {
-                        let t_idx = cursor - offset;
-                        if t_idx < test_options.len() {
-                            toggle_test(&mut selected_tests, test_options[t_idx].0);
-                        }
-                    }
-                }
-
-                // Toggle at cursor: Space or 'x'
-                KeyCode::Char(' ')
+                | KeyCode::Char('>')
+                | KeyCode::Char(' ')
                 | KeyCode::Char('x')
                 | KeyCode::Char('X') => {
-                    if cursor == 0 {
-                        let all = Language::ALL;
-                        let cur_idx = all.iter().position(|&l| l == current_lang).unwrap_or(0);
-                        let next_idx = (cur_idx + 1) % all.len();
-                        current_lang = all[next_idx];
-                        msg = get_messages(current_lang);
-                    } else if cursor == 1 {
-                        iface_idx = (iface_idx + 1) % (ifaces.len() + 1);
-                    } else if cursor == 2 {
-                        if v6_supported {
-                            ip_version = if ip_version == "ipv4" { "ipv6".to_string() } else { "ipv4".to_string() };
-                        }
-                    } else if cursor == 3 {
-                        conc_idx = (conc_idx + 1) % presets.len();
-                    } else if cursor == 4 {
-                        fp_idx = (fp_idx + 1) % TlsFingerprint::ALL.len();
-                    } else if cursor == 5 {
-                        timeout = (timeout + 1.0).min(TIMEOUT_MAX_SECS);
-                    } else if cursor == 6 {
-                        let all = dpi_core::config::DomainPreset::ALL;
-                        preset_idx = (preset_idx + 1) % all.len();
-                    } else if cursor >= offset {
-                        let t_idx = cursor - offset;
-                        if t_idx < test_options.len() {
-                            toggle_test(&mut selected_tests, test_options[t_idx].0);
-                        }
-                    }
+                    state.step_row(cursor, &test_options, true);
                 }
 
                 // Direct toggle by digit
                 KeyCode::Char(c @ '0'..='7') => {
-                    toggle_test(&mut selected_tests, c);
+                    toggle_test(&mut state.selected_tests, c);
                 }
 
                 // Start tests: Enter or 'r' (Run) / 'g' (Go)
@@ -436,24 +467,12 @@ async fn run_menu_loop(
                 | KeyCode::Char('R')
                 | KeyCode::Char('g')
                 | KeyCode::Char('G') => {
-                    if selected_tests.is_empty() {
+                    if state.selected_tests.is_empty() {
                         // Refuse to run when no test is checked.
-                        notice = Some(msg.menu_need_one.to_string());
+                        notice = Some(state.msg.menu_need_one.to_string());
                         continue;
                     }
-                    return MenuResult::Run(MenuSelection {
-                        selected_tests: sorted_selection(&selected_tests),
-                        ip_version: ip_version.clone(),
-                        concurrency: presets[conc_idx],
-                        timeout,
-                        language: current_lang,
-                        tls_fingerprint: TlsFingerprint::ALL[fp_idx],
-                        interface: iface_idx
-                            .checked_sub(1)
-                            .and_then(|pos| ifaces.get(pos))
-                            .map(|target| target.name.clone()),
-                        preset: dpi_core::config::DomainPreset::ALL[preset_idx],
-                    });
+                    return MenuResult::Run(state.to_selection());
                 }
 
                 // Quit: 'q' or Esc. Nothing is recorded here — the state file is
@@ -812,6 +831,80 @@ mod tests {
         assert_eq!(sorted_selection(&s), "13");
         toggle_test(&mut s, '1');
         assert_eq!(sorted_selection(&s), "3");
+    }
+
+    /// Stepping a menu row backward or forward wraps cyclers at both ends,
+    /// clamps timeout inside `TIMEOUT_MIN_SECS..=TIMEOUT_MAX_SECS`, leaves the
+    /// IP version row locked when IPv6 is unavailable, and toggles test rows.
+    #[test]
+    fn test_step_row_cycles_every_row_and_respects_bounds() {
+        let iface = dpi_core::net::bind::BindTarget {
+            name: "eth0".to_string(),
+            v4: Some("192.0.2.1".parse().expect("doc ip")),
+            v6: None,
+            label: "eth0 (192.0.2.1)".to_string(),
+            device: false,
+        };
+        let mut state = MenuState {
+            current_lang: Language::ALL[0],
+            msg: get_messages(Language::ALL[0]),
+            ip_version: "ipv4".to_string(),
+            presets: vec![1, 5, 20],
+            conc_idx: 0,
+            fp_idx: 0,
+            ifaces: vec![iface],
+            iface_idx: 0,
+            v6_supported: false,
+            timeout: TIMEOUT_MIN_SECS,
+            preset_idx: 0,
+            selected_tests: ['1'].into_iter().collect(),
+        };
+        let test_options = get_test_options(&state.msg);
+
+        // Row 0: language wraps both ways and refreshes `msg`.
+        state.step_row(0, &test_options, false);
+        assert_eq!(state.current_lang, *Language::ALL.last().expect("non-empty"));
+        assert_eq!(state.msg.lang, state.current_lang);
+        state.step_row(0, &test_options, true);
+        assert_eq!(state.current_lang, Language::ALL[0]);
+
+        // Row 1: interface slots include auto (0) plus each resolved interface.
+        state.step_row(1, &test_options, false);
+        assert_eq!(state.iface_idx, 1);
+        state.step_row(1, &test_options, true);
+        assert_eq!(state.iface_idx, 0);
+
+        // Row 2: IPv6 stays locked when unsupported, toggles when supported.
+        state.step_row(2, &test_options, true);
+        assert_eq!(state.ip_version, "ipv4");
+        state.v6_supported = true;
+        state.step_row(2, &test_options, true);
+        assert_eq!(state.ip_version, "ipv6");
+        state.step_row(2, &test_options, false);
+        assert_eq!(state.ip_version, "ipv4");
+
+        // Row 3 & 4 & 6: concurrency, fingerprint, and preset wrap at 0.
+        state.step_row(3, &test_options, false);
+        assert_eq!(state.conc_idx, 2);
+        state.step_row(4, &test_options, false);
+        assert_eq!(state.fp_idx, TlsFingerprint::ALL.len() - 1);
+        state.step_row(6, &test_options, false);
+        assert_eq!(state.preset_idx, dpi_core::config::DomainPreset::ALL.len() - 1);
+
+        // Row 5: timeout clamps rather than wrapping.
+        state.step_row(5, &test_options, false);
+        assert_eq!(state.timeout, TIMEOUT_MIN_SECS);
+        state.timeout = TIMEOUT_MAX_SECS;
+        state.step_row(5, &test_options, true);
+        assert_eq!(state.timeout, TIMEOUT_MAX_SECS);
+        state.step_row(5, &test_options, false);
+        assert_eq!(state.timeout, TIMEOUT_MAX_SECS - 1.0);
+
+        // Row >= 7: toggles the corresponding test digit in either direction.
+        state.step_row(MENU_FIXED_ROWS + 1, &test_options, true);
+        assert!(!state.selected_tests.contains(&'1'));
+        state.step_row(MENU_FIXED_ROWS + 1, &test_options, false);
+        assert!(state.selected_tests.contains(&'1'));
     }
 
     #[test]

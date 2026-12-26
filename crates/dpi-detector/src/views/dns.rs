@@ -104,24 +104,39 @@ pub(crate) struct PartialDnsEndpoint {
     pub min_ms: f64,
 }
 
+/// Groups `(addr, name, port)` server tuples by provider name, preserving each
+/// provider's endpoint insertion order.
+fn group_addrs_by_name(
+    servers: &[(String, String, u16)],
+) -> std::collections::HashMap<&str, Vec<&str>> {
+    let mut by_name: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for (addr, name, _) in servers {
+        by_name.entry(name.as_str()).or_default().push(addr.as_str());
+    }
+    by_name
+}
+
 /// One latency line per endpoint: per-domain minimum in green (or yellow on partial
-/// packet loss), per-addr fail label. Partial endpoints are recorded for post-table listing.
-#[allow(clippy::too_many_arguments, reason = "the report, the endpoint's identity and the caller's partial-endpoint sink; grouping them would not shorten the call")]
+/// packet loss), per-addr fail label, or a dim dash when the provider has no
+/// endpoints of this kind. Partial endpoints are recorded for post-table listing.
 fn dns_latency_lines(
     report: &DnsAvailReport,
     kind: ProbeKind,
     name: &str,
-    addrs: &[String],
-    domains: &[String],
-    udp: bool,
+    addrs: &[&str],
     partial: &mut Vec<PartialDnsEndpoint>,
     ms_unit: &str,
 ) -> Vec<(String, Color)> {
+    if addrs.is_empty() {
+        return vec![("—".to_string(), Color::DarkGrey)];
+    }
+    let udp = kind == ProbeKind::Udp;
+    let domains = if udp { &report.allowed } else { &report.forbidden };
     let mut lines = Vec::new();
-    for a in addrs {
+    for &a in addrs {
         let key = dpi_core::probe::dns_avail::ProbeKey {
             kind,
-            addr: a.clone(),
+            addr: a.to_string(),
             name: name.to_string(),
         };
         let dm = report.raw.get(&key);
@@ -150,7 +165,7 @@ fn dns_latency_lines(
             partial.push(PartialDnsEndpoint {
                 provider: name.to_string(),
                 protocol: proto,
-                endpoint: a.clone(),
+                endpoint: a.to_string(),
                 ok: vals.len(),
                 total: domains.len(),
                 min_ms: min,
@@ -220,57 +235,43 @@ pub(crate) fn render_dns_availability(report: &DnsAvailReport, cfg: &AppConfig, 
     ]);
     table.set_header(header);
     // by-name endpoint grouping
-    let mut udp_by_name: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    for (a, n, _) in &report.udp_servers {
-        udp_by_name.entry(n.clone()).or_default().push(a.clone());
-    }
-    let mut doh_by_name: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    for (a, n, _) in &report.doh_servers {
-        doh_by_name.entry(n.clone()).or_default().push(a.clone());
-    }
-    let mut dot_by_name: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    for (a, n, _) in &report.dot_servers {
-        dot_by_name.entry(n.clone()).or_default().push(a.clone());
-    }
+    let udp_by_name = group_addrs_by_name(&report.udp_servers);
+    let doh_by_name = group_addrs_by_name(&report.doh_servers);
+    let dot_by_name = group_addrs_by_name(&report.dot_servers);
 
     let mut partial_endpoints = Vec::new();
+    let ms_unit = msg.ms_unit.trim();
 
     for name in &report.all_names {
-        // DoH cell: one line per endpoint. The endpoints are borrowed from the
-        // map, not copied out of it: the lines only read them.
-        let doh_addrs: &[String] = doh_by_name.get(name).map_or(&[], Vec::as_slice);
-        let doh_lines: Vec<(String, Color)> = if doh_addrs.is_empty() {
-            vec![("—".to_string(), Color::DarkGrey)]
-        } else {
-            dns_latency_lines(report, ProbeKind::DohWire, name, doh_addrs, &report.forbidden, false, &mut partial_endpoints, msg.ms_unit.trim())
-        };
+        // DoH cell: one line per endpoint.
+        let doh_addrs: &[&str] = doh_by_name.get(name.as_str()).map_or(&[], Vec::as_slice);
+        let doh_lines = dns_latency_lines(
+            report, ProbeKind::DohWire, name, doh_addrs, &mut partial_endpoints, ms_unit,
+        );
 
         // DoT cell: one line per endpoint.
-        let mut dot_lines: Vec<(String, Color)> = Vec::new();
-        if has_dot {
-            let dot_addrs: &[String] = dot_by_name.get(name).map_or(&[], Vec::as_slice);
-            if dot_addrs.is_empty() {
-                dot_lines.push(("—".to_string(), Color::DarkGrey));
-            } else {
-                dot_lines = dns_latency_lines(report, ProbeKind::Dot, name, dot_addrs, &report.forbidden, false, &mut partial_endpoints, msg.ms_unit.trim());
-            }
-        }
+        let dot_lines = if has_dot {
+            let dot_addrs: &[&str] = dot_by_name.get(name.as_str()).map_or(&[], Vec::as_slice);
+            dns_latency_lines(
+                report, ProbeKind::Dot, name, dot_addrs, &mut partial_endpoints, ms_unit,
+            )
+        } else {
+            Vec::new()
+        };
 
         // UDP cell (trusted-domain ping): one line per endpoint.
-        let udp_addrs: &[String] = udp_by_name.get(name).map_or(&[], Vec::as_slice);
-        let udp_lines: Vec<(String, Color)> = if udp_addrs.is_empty() {
-            vec![("—".to_string(), Color::DarkGrey)]
-        } else {
-            dns_latency_lines(report, ProbeKind::Udp, name, udp_addrs, &report.allowed, true, &mut partial_endpoints, msg.ms_unit.trim())
-        };
+        let udp_addrs: &[&str] = udp_by_name.get(name.as_str()).map_or(&[], Vec::as_slice);
+        let udp_lines = dns_latency_lines(
+            report, ProbeKind::Udp, name, udp_addrs, &mut partial_endpoints, ms_unit,
+        );
         // Egress cell
         let mut egress_lines: Vec<(String, Option<Color>)> = Vec::new();
-        for a in udp_addrs {
-            let key = dpi_core::probe::dns_avail::ProbeKey { kind: ProbeKind::Udp, addr: a.clone(), name: name.clone() };
+        for &a in udp_addrs {
+            let key = dpi_core::probe::dns_avail::ProbeKey { kind: ProbeKind::Udp, addr: a.to_string(), name: name.clone() };
             let alive = report.raw.get(&key).map(|dm| {
                 report.allowed.iter().any(|d| dm.get(d).copied().flatten().is_some())
             }).unwrap_or(false);
-            let eip = report.egress.get(&(a.clone(), name.clone())).copied().flatten();
+            let eip = report.egress.get(&(a.to_string(), name.clone())).copied().flatten();
             match (alive, eip) {
                 (false, _) => egress_lines.push((format!("{}: {}", a, msg.timeout_label), Some(Color::DarkGrey))),
                 (true, None) => egress_lines.push((format!("{}: {}", a, msg.egress_na), Some(Color::DarkGrey))),
@@ -315,7 +316,7 @@ pub(crate) fn render_dns_availability(report: &DnsAvailReport, cfg: &AppConfig, 
         // Substitution cell
         let mut subst_lines: Vec<(String, Color)> = Vec::new();
         if !udp_addrs.is_empty() && !report.forbidden.is_empty() {
-            for a in udp_addrs {
+            for &a in udp_addrs {
                 let (judged, sub) = subst_counts(report, a, name);
                 if judged == 0 {
                     // Nothing came back for any forbidden domain: no answer and
@@ -921,5 +922,20 @@ mod tests {
             out.contains("\x1b[32m198.51.100.1→GOOGLE"),
             "sanitized org still renders cleanly and matches whitelist: {out}"
         );
+    }
+
+    /// Endpoints under the same provider must keep their configured insertion
+    /// order so multi-endpoint cells line up consistently across columns.
+    #[test]
+    fn group_addrs_by_name_preserves_endpoint_order() {
+        let servers = vec![
+            ("192.0.2.2".to_string(), "Alpha".to_string(), 53),
+            ("198.51.100.1".to_string(), "Beta".to_string(), 53),
+            ("192.0.2.1".to_string(), "Alpha".to_string(), 5353),
+        ];
+        let grouped = group_addrs_by_name(&servers);
+        assert_eq!(grouped.get("Alpha").map(Vec::as_slice), Some(["192.0.2.2", "192.0.2.1"].as_slice()));
+        assert_eq!(grouped.get("Beta").map(Vec::as_slice), Some(["198.51.100.1"].as_slice()));
+        assert!(!grouped.contains_key("Gamma"));
     }
 }

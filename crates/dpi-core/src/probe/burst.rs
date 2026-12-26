@@ -596,11 +596,6 @@ pub async fn burst_profile(
     if let Some(alpn) = settings.alpn.offered() {
         profile = profile.alpn(alpn);
     }
-    // The fields are public, so a hand-built `BurstSettings { attempts: 0 }`
-    // reaches here without passing through `clamped`; a zero-attempt round
-    // would report an empty result set that reads like a measurement. Fire the
-    // round `clamped` would have produced instead.
-    let round_attempts = if settings.attempts == 0 { BURST_MIN_ATTEMPTS } else { settings.attempts };
     // Ensure direct callers of `burst_profile` also honor `settings.timeout`
     // inside `check_http`, avoiding a clone when `burst_targets` already set it.
     let target_timeout = settings.timeout.as_secs_f64();
@@ -613,10 +608,7 @@ pub async fn burst_profile(
     };
     let round = Arc::new(Round { fingerprint, axis: settings.tls, cfg: round_cfg });
 
-    let mut launches = JoinSet::new();
-    for index in 0..round_attempts {
-        let addr = *addr;
-        let domain = domain.to_string();
+    run_round(*addr, domain, fingerprint, settings, |spec| {
         // A connector per attempt, not per round. The `ClientConfig` owns the
         // session-ticket store, so one shared connector lets the third attempt
         // resume the session the first one opened — and a resumed hello carries a
@@ -626,47 +618,19 @@ pub async fn burst_profile(
         // ticket out of the next probe's ClientHello.
         let profile = profile.clone();
         let round = Arc::clone(&round);
-        let limit = settings.timeout;
-        let launch_gap = settings.launch_gap;
-        let variant = settings.variant.clone();
-        launches.spawn(async move {
-            // The clock, not the previous attempt's completion: this is what
-            // keeps the round inside a rate window on a slow link.
-            if index > 0 {
-                tokio::time::sleep(launch_gap * index as u32).await;
-            }
-            let connector = RustlsConnector::with_variant(profile, variant.as_ref());
-            let attempt = match connect_attempt(addr, limit).await {
+        async move {
+            let connector = RustlsConnector::with_variant(profile, spec.variant.as_ref());
+            match connect_attempt(spec.addr, spec.limit).await {
                 Ok((stream, tracker)) => {
-                    handshake_attempt(&connector, &domain, stream, tracker, limit, &round).await
+                    handshake_attempt(&connector, &spec.domain, stream, tracker, spec.limit, &round)
+                        .await
                 }
                 // A dial that never came up is this attempt's whole result.
                 Err(attempt) => attempt,
-            };
-            (index, attempt)
-        });
-    }
-
-    // Collected by launch order, which is the order the report prints them in:
-    // the k-th line is the k-th connection that went out, not the k-th that
-    // finished.
-    let mut slots: Vec<Option<BurstAttempt>> = (0..round_attempts).map(|_| None).collect();
-    while let Some(joined) = launches.join_next().await {
-        if let Ok((index, attempt)) = joined {
-            slots[index] = Some(attempt);
+            }
         }
-    }
-    let attempts = slots
-        .into_iter()
-        .map(|slot| {
-            slot.unwrap_or(BurstAttempt {
-                status: DpiStatus::Err,
-                detail: Detail::Other("attempt aborted".to_string()),
-                ms: 0,
-            })
-        })
-        .collect();
-    BurstProfileReport { fingerprint, attempts }
+    })
+    .await
 }
 
 /// One profile's round over QUIC: the same overlap as the TCP round, one attempt
@@ -684,29 +648,75 @@ async fn quic_profile(
     fingerprint: TlsFingerprint,
     settings: &BurstSettings,
 ) -> BurstProfileReport {
-    let round_attempts = if settings.attempts == 0 { BURST_MIN_ATTEMPTS } else { settings.attempts };
+    run_round(*addr, domain, fingerprint, settings, |spec| async move {
+        let started = Instant::now();
+        let (status, detail) = crate::probe::quic::attempt_once(
+            spec.addr,
+            &spec.domain,
+            spec.fingerprint,
+            spec.limit,
+            spec.variant.as_ref(),
+        )
+        .await;
+        BurstAttempt { status, detail, ms: started.elapsed().as_millis() as u64 }
+    })
+    .await
+}
+
+/// Shared per-attempt context handed to each round's attempt builder.
+struct AttemptSpec {
+    addr: SocketAddr,
+    domain: Arc<str>,
+    fingerprint: TlsFingerprint,
+    limit: Duration,
+    variant: Option<HelloVariant>,
+}
+
+/// Runs one profile's round: schedules overlapping attempts spaced
+/// [`BurstSettings::launch_gap`] apart and collects their verdicts in launch
+/// order.
+async fn run_round<F, Fut>(
+    addr: SocketAddr,
+    domain: &str,
+    fingerprint: TlsFingerprint,
+    settings: &BurstSettings,
+    mut make_attempt: F,
+) -> BurstProfileReport
+where
+    F: FnMut(AttemptSpec) -> Fut,
+    Fut: Future<Output = BurstAttempt> + Send + 'static,
+{
+    // The fields are public, so a hand-built `BurstSettings { attempts: 0 }`
+    // reaches here without passing through `clamped`; a zero-attempt round
+    // would report an empty result set that reads like a measurement. Fire the
+    // round `clamped` would have produced instead.
+    let round_attempts = settings.attempts.max(BURST_MIN_ATTEMPTS);
+    let launch_gap = settings.launch_gap;
+    let domain: Arc<str> = Arc::from(domain);
+
     let mut launches = JoinSet::new();
     for index in 0..round_attempts {
-        let addr = *addr;
-        let domain = domain.to_string();
-        let limit = settings.timeout;
-        let launch_gap = settings.launch_gap;
-        let variant = settings.variant.clone();
+        let attempt = make_attempt(AttemptSpec {
+            addr,
+            domain: Arc::clone(&domain),
+            fingerprint,
+            limit: settings.timeout,
+            variant: settings.variant.clone(),
+        });
         launches.spawn(async move {
             // The clock, not the previous attempt's completion: this is what
             // keeps the round inside a rate window on a slow link.
             if index > 0 {
                 tokio::time::sleep(launch_gap * index as u32).await;
             }
-            let started = Instant::now();
-            let (status, detail) =
-                crate::probe::quic::attempt_once(addr, &domain, fingerprint, limit, variant.as_ref())
-                    .await;
-            (index, BurstAttempt { status, detail, ms: started.elapsed().as_millis() as u64 })
+            (index, attempt.await)
         });
     }
-    // Collected by launch order, which is the order the report prints them in.
-    let mut slots: Vec<Option<BurstAttempt>> = (0..round_attempts).map(|_| None).collect();
+
+    // Collected by launch order, which is the order the report prints them in:
+    // the k-th line is the k-th connection that went out, not the k-th that
+    // finished.
+    let mut slots: Vec<Option<BurstAttempt>> = vec![None; round_attempts];
     while let Some(joined) = launches.join_next().await {
         if let Ok((index, attempt)) = joined {
             slots[index] = Some(attempt);
@@ -715,7 +725,7 @@ async fn quic_profile(
     let attempts = slots
         .into_iter()
         .map(|slot| {
-            slot.unwrap_or(BurstAttempt {
+            slot.unwrap_or_else(|| BurstAttempt {
                 status: DpiStatus::Err,
                 detail: Detail::Other("attempt aborted".to_string()),
                 ms: 0,
@@ -1572,5 +1582,52 @@ mod tests {
             report.failure_counts(),
             vec![(DpiStatus::TlsDropped, 3), (DpiStatus::TlsRst, 1)]
         );
+    }
+
+    /// Attempts must be collected in launch order even when a later attempt
+    /// finishes first, and a hand-built `attempts == 0` must still fire
+    /// `BURST_MIN_ATTEMPTS` rather than returning an empty report.
+    #[tokio::test]
+    async fn run_round_preserves_launch_order_and_min_attempts() {
+        let addr: SocketAddr = "127.0.0.1:443".parse().expect("addr");
+        let mut plan = settings(2, 1000, vec![]);
+        plan.launch_gap = Duration::ZERO;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut tx = Some(tx);
+        let mut rx = Some(rx);
+        let mut idx = 0usize;
+
+        let report = run_round(addr, "example.com", TlsFingerprint::Rustls, &plan, |_| {
+            let my_idx = idx;
+            idx += 1;
+            let my_tx = if my_idx == 1 { tx.take() } else { None };
+            let my_rx = if my_idx == 0 { rx.take() } else { None };
+            async move {
+                if let Some(rx) = my_rx {
+                    let _ = rx.await;
+                    BurstAttempt { status: DpiStatus::Ok, detail: Detail::None, ms: 10 }
+                } else {
+                    if let Some(tx) = my_tx {
+                        let _ = tx.send(());
+                    }
+                    BurstAttempt { status: DpiStatus::TlsRst, detail: Detail::RstHello, ms: 20 }
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(report.attempts.len(), 2);
+        assert_eq!(report.attempts[0].status, DpiStatus::Ok);
+        assert_eq!(report.attempts[0].ms, 10);
+        assert_eq!(report.attempts[1].status, DpiStatus::TlsRst);
+        assert_eq!(report.attempts[1].ms, 20);
+
+        let mut zero = settings(0, 1000, vec![]);
+        zero.launch_gap = Duration::ZERO;
+        let zero_report = run_round(addr, "example.com", TlsFingerprint::Rustls, &zero, |_| async {
+            BurstAttempt { status: DpiStatus::Ok, detail: Detail::None, ms: 1 }
+        })
+        .await;
+        assert_eq!(zero_report.attempts.len(), BURST_MIN_ATTEMPTS);
     }
 }

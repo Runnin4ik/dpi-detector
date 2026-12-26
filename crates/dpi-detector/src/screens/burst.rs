@@ -94,6 +94,229 @@ pub(crate) async fn burst_settings_menu(
     burst_settings_loop(&msg, lang, initial, domain_count, current_domain).await
 }
 
+/// Mutable state of the burst settings editor, bundled so rendering, stepping
+/// and confirmation share named fields instead of positional integer lists.
+struct BurstEditorState<'a> {
+    cursor: usize,
+    attempts: usize,
+    timeout_secs: u64,
+    gap_ms: u64,
+    tls: BurstTlsVersion,
+    alpn: BurstAlpn,
+    text: String,
+    edited: bool,
+    editing: bool,
+    profile_index: usize,
+    profiles: Vec<TlsFingerprint>,
+    given: &'a [TlsFingerprint],
+    domain_count: usize,
+}
+
+impl<'a> BurstEditorState<'a> {
+    fn new(initial: &'a BurstSettings, domain_count: usize, current_domain: Option<&str>) -> Self {
+        // The list the run was configured with: the CLI's names, or the default set
+        // when it named none. It is the cycler's last position and what the row opens
+        // on, so a launch from a terminal runs what the CLI asked for and falls back
+        // to the defaults for everything the CLI left out — a row changes a value
+        // only when it is stepped.
+        let given = initial.profiles.as_slice();
+        // The row and the plan are the same value, so what Enter starts is what the
+        // row says.
+        let profile_index = profile_index_of(given);
+        let profiles = profiles_for_index(profile_index, given);
+        Self {
+            cursor: BURST_ROW_ATTEMPTS,
+            attempts: initial.attempts,
+            timeout_secs: initial.timeout.as_secs(),
+            gap_ms: initial.launch_gap.as_millis() as u64,
+            tls: initial.tls,
+            alpn: initial.alpn,
+            // The box opens holding the host the caller probed last, so a repeated run
+            // shows what it is about to probe, and the first typed character replaces it
+            // — with the caret at the end, typing into a prefilled box read as an append
+            // to a domain the user meant to replace. Emptying the box means the
+            // configured list again.
+            text: current_domain.unwrap_or_default().to_string(),
+            edited: current_domain.is_none(),
+            editing: false,
+            profile_index,
+            profiles,
+            given,
+            domain_count,
+        }
+    }
+
+    /// Steps the active row down (`forward == false`) or up (`forward == true`)
+    /// while outside the domain input field; pressing Right on the domain row
+    /// enters editing mode.
+    fn step_row(&mut self, forward: bool) {
+        match self.cursor {
+            BURST_ROW_DOMAIN if forward => self.editing = true,
+            BURST_ROW_ATTEMPTS => {
+                self.attempts = cycle(self.attempts, forward, BURST_MIN_ATTEMPTS, BURST_MAX_ATTEMPTS);
+            }
+            BURST_ROW_TIMEOUT => {
+                self.timeout_secs = if forward {
+                    self.timeout_secs.saturating_add(1).min(BURST_MAX_TIMEOUT_SECS)
+                } else {
+                    self.timeout_secs.saturating_sub(1).max(BURST_MIN_TIMEOUT_SECS)
+                };
+            }
+            BURST_ROW_GAP => self.gap_ms = step_gap(self.gap_ms, forward),
+            // The TLS axis has three values, so each direction steps it.
+            BURST_ROW_TLS => self.tls = flip_tls(self.tls, forward),
+            // The ALPN axis has three values too, and the third one leaves
+            // TCP: `h3` runs over QUIC.
+            BURST_ROW_HTTP => self.alpn = flip_alpn(self.alpn, forward),
+            BURST_ROW_PROFILES => {
+                let next = if forward {
+                    (self.profile_index + 1) % PROFILE_CHOICES
+                } else {
+                    (self.profile_index + PROFILE_CHOICES - 1) % PROFILE_CHOICES
+                };
+                self.profile_index = next;
+                self.profiles = profiles_for_index(next, self.given);
+            }
+            _ => {}
+        }
+    }
+
+    fn push_char(&mut self, c: char) {
+        domain_push(&mut self.text, c, &mut self.edited);
+    }
+
+    /// Confirms the edited state into a [`BurstChoice`], cleaning the domain
+    /// box and preserving fields the screen has no row for (`variant`).
+    fn finish(self, initial: &BurstSettings) -> BurstChoice {
+        // The same cleaner the configured list goes through, so a pasted
+        // URL probes its host and an empty box means that list.
+        let domain = clean_domain(&self.text);
+        let settings = finish_burst_settings(
+            BurstSettings::clamped(
+                self.attempts,
+                self.timeout_secs,
+                self.gap_ms,
+                self.tls,
+                self.alpn,
+                self.profiles,
+            ),
+            initial,
+        );
+        BurstChoice { settings, domain }
+    }
+
+    /// Draws the settings screen from the editor's current state.
+    fn render(&self, msg: &Messages, lang: Language, prev_max: &mut usize, drawn: &mut u16) {
+        let rows = self.rows(msg, lang);
+        frame_home(*drawn);
+        output_str(&frame_repaint(&rows, prev_max));
+        *drawn = rows.len() as u16;
+    }
+
+    /// Builds the settings screen's rows, borders and footer included. Pure, so
+    /// the layout (a row never wider than the box, the prompt under the input
+    /// box) is testable without a terminal.
+    fn rows(&self, msg: &Messages, lang: Language) -> Vec<String> {
+        let label = |s: &str| format_bidi(s, lang);
+        let mark = |row: usize| if self.cursor == row { "►" } else { " " };
+        let field = |row: usize, name: &str, value: String| {
+            let name = if name.is_empty() {
+                String::new()
+            } else {
+                format!("{}:", name.trim_end_matches(':'))
+            };
+            format!("  {} {} {}", mark(row), pad_width(&label(&name), BURST_LABEL_WIDTH), value)
+        };
+        let steer = |row: usize, value: String| {
+            if self.cursor == row {
+                format!("\x1b[1;33m<\x1b[0m {} \x1b[1;33m>\x1b[0m", value)
+            } else {
+                format!("< {} >", value)
+            }
+        };
+
+        let mut lines: Vec<String> = Vec::with_capacity(8);
+        lines.push(field(BURST_ROW_ATTEMPTS, msg.burst_field_attempts, steer(BURST_ROW_ATTEMPTS, self.attempts.to_string())));
+        lines.push(field(BURST_ROW_TIMEOUT, msg.burst_field_timeout, steer(BURST_ROW_TIMEOUT, self.timeout_secs.to_string())));
+        // The unit of the value is translated, so the whole template comes from
+        // `Messages` (rule 6) instead of a format literal here.
+        let gap_value = msg.burst_gap_value.replacen("{}", &self.gap_ms.to_string(), 1);
+        lines.push(field(BURST_ROW_GAP, msg.burst_field_gap, steer(BURST_ROW_GAP, gap_value)));
+        // Canonical protocol tokens, never translated (rule 4).
+        lines.push(field(BURST_ROW_TLS, msg.burst_field_tls, steer(BURST_ROW_TLS, self.tls.token().to_string())));
+        lines.push(field(BURST_ROW_HTTP, msg.burst_field_http, steer(BURST_ROW_HTTP, self.alpn.token().to_string())));
+
+        // Domain: an input box whose own background carries the state — dark grey
+        // while the row is only selected (letters are still hotkeys), blue while it
+        // is being typed into (letters become text). The brackets and the pad are
+        // painted with the same background, so the box reads as one field instead of
+        // a color behind some text.
+        let domain_value = {
+            let (background, foreground, inner, visible) = if self.editing {
+                let shown = tail_of(&self.text, BURST_INPUT_WIDTH - 1);
+                let visible = shown.chars().count() + 1;
+                (EDITING_BG, EDITING_FG, format!("{}\x1b[1;33m▏", shown), visible)
+            } else if self.text.is_empty() {
+                let placeholder = label(msg.burst_domain_placeholder);
+                // Translated text, so it is measured in display columns: a Chinese
+                // glyph is two of them, and counting characters left the box five
+                // columns wider than the panel in Chinese.
+                let visible = strip_ansi_len(&placeholder);
+                (IDLE_BG, IDLE_FG, placeholder, visible)
+            } else {
+                let shown = tail_of(&self.text, BURST_INPUT_WIDTH);
+                let visible = shown.chars().count();
+                (IDLE_BG, TYPED_FG, shown, visible)
+            };
+            format!(
+                "{}{}[ {}{} ]\x1b[0m",
+                background,
+                foreground,
+                inner,
+                " ".repeat(BURST_INPUT_WIDTH.saturating_sub(visible))
+            )
+        };
+        lines.push(field(BURST_ROW_DOMAIN, msg.burst_field_domain, domain_value));
+        // The value column of the row above, so the prompt sits under the field.
+        lines.push(format!(
+            "{}{}\x1b[2m{} ({})\x1b[0m",
+            " ".repeat(4 + BURST_LABEL_WIDTH),
+            " ",
+            label(msg.burst_domain_default_hint),
+            self.domain_count
+        ));
+
+        // Profiles cycle like the main menu's fingerprint row: one value with its
+        // position, moved by the same keys. The first value is every shape at once —
+        // the run then puts one shape per row of the table — and the last is the list
+        // the run was configured with, which is the position the row opens on: what
+        // the row says is what Enter starts, whether that is one shape, all of them,
+        // or the names the CLI was given.
+        let profile_value = {
+            let name = if self.profile_index == PROFILE_GIVEN {
+                profile_list_label(self.given)
+            } else if self.profile_index == 0 {
+                label(msg.burst_profiles_all)
+            } else {
+                // Latin with the pinned version, like the table headers: the cycler
+                // names the exact shape the run will use (rule 4, never translated).
+                TlsFingerprint::ALL[self.profile_index - 1].display_label().to_string()
+            };
+            format!("{} \x1b[2m[{}/{}]\x1b[0m", name, self.profile_index + 1, PROFILE_CHOICES)
+        };
+        lines.push(field(BURST_ROW_PROFILES, msg.burst_field_profiles, profile_value));
+
+        // Same shared box as the menu: the settings screen used to carry its own
+        // copy of the border, the title pad and the per-row pad.
+        let mut rows: Vec<String> = panel_to_string(&format_bidi(msg.burst_settings_title, lang), &lines)
+            .lines()
+            .map(clean_output)
+            .collect();
+        rows.push(clean_output(&asc(&burst_hotkey_row(msg, lang, plain_mode()))));
+        rows
+    }
+}
+
 async fn burst_settings_loop(
     msg: &Messages,
     lang: Language,
@@ -101,39 +324,13 @@ async fn burst_settings_loop(
     domain_count: usize,
     current_domain: Option<&str>,
 ) -> Option<BurstChoice> {
-    let mut cursor = BURST_ROW_ATTEMPTS;
-    let mut attempts = initial.attempts;
-    let mut timeout_secs = initial.timeout.as_secs();
-    let mut gap_ms = initial.launch_gap.as_millis() as u64;
-    let mut tls = initial.tls;
-    let mut alpn = initial.alpn;
-    // The box opens holding the host the caller probed last, so a repeated run
-    // shows what it is about to probe, and the first typed character replaces it
-    // — with the caret at the end, typing into a prefilled box read as an append
-    // to a domain the user meant to replace. Emptying the box means the
-    // configured list again.
-    let mut text = current_domain.unwrap_or_default().to_string();
-    let mut edited = current_domain.is_none();
-    let mut editing = false;
-    // The list the run was configured with: the CLI's names, or the default set
-    // when it named none. It is the cycler's last position and what the row opens
-    // on, so a launch from a terminal runs what the CLI asked for and falls back
-    // to the defaults for everything the CLI left out — a row changes a value
-    // only when it is stepped.
-    let given = initial.profiles.as_slice();
-    // The row and the plan are the same value, so what Enter starts is what the
-    // row says.
-    let mut profile_index = profile_index_of(given);
-    let mut profiles = profiles_for_index(profile_index, given);
+    let mut state = BurstEditorState::new(initial, domain_count, current_domain);
     let mut prev_max = 0usize;
     let mut drawn = 0u16;
     let mut reader = EventStream::new();
 
     loop {
-        draw_burst_settings(
-            msg, lang, cursor, attempts, timeout_secs, gap_ms, tls, alpn, &text, editing,
-            profile_index, given, domain_count, &mut prev_max, &mut drawn,
-        );
+        state.render(msg, lang, &mut prev_max, &mut drawn);
 
         let ev = match reader.next().await {
             Some(Ok(ev)) => ev,
@@ -155,7 +352,7 @@ async fn burst_settings_loop(
         // Outside the text field a key is a command, so it resolves through the
         // layout mapping like every other screen; inside it, letters are text
         // and must arrive exactly as typed.
-        let code = if editing {
+        let code = if state.editing {
             code
         } else {
             match code {
@@ -170,44 +367,35 @@ async fn burst_settings_loop(
         match code {
             KeyCode::Esc => return None,
             KeyCode::Up | KeyCode::BackTab => {
-                cursor = cursor.saturating_sub(1);
-                editing = false;
+                state.cursor = state.cursor.saturating_sub(1);
+                state.editing = false;
             }
             KeyCode::Down | KeyCode::Tab => {
-                cursor = (cursor + 1).min(BURST_ROW_PROFILES);
-                editing = false;
+                state.cursor = (state.cursor + 1).min(BURST_ROW_PROFILES);
+                state.editing = false;
             }
-            KeyCode::Char('q') | KeyCode::Char('Q') if !editing => return None,
+            KeyCode::Char('q') | KeyCode::Char('Q') if !state.editing => return None,
             KeyCode::Char('w')
             | KeyCode::Char('W')
             | KeyCode::Char('z')
             | KeyCode::Char('Z')
             | KeyCode::Char('k')
             | KeyCode::Char('K')
-            if !editing => {
-                cursor = cursor.saturating_sub(1);
-                editing = false;
+            if !state.editing => {
+                state.cursor = state.cursor.saturating_sub(1);
+                state.editing = false;
             }
             KeyCode::Char('s')
             | KeyCode::Char('S')
             | KeyCode::Char('j')
             | KeyCode::Char('J')
-            if !editing => {
-                cursor = (cursor + 1).min(BURST_ROW_PROFILES);
-                editing = false;
+            if !state.editing => {
+                state.cursor = (state.cursor + 1).min(BURST_ROW_PROFILES);
+                state.editing = false;
             }
-            KeyCode::Enter => {
-                // The same cleaner the configured list goes through, so a pasted
-                // URL probes its host and an empty box means that list.
-                let domain = clean_domain(&text);
-                let settings = finish_burst_settings(
-                    BurstSettings::clamped(attempts, timeout_secs, gap_ms, tls, alpn, profiles),
-                    initial,
-                );
-                return Some(BurstChoice { settings, domain });
-            }
+            KeyCode::Enter => return Some(state.finish(initial)),
             // Left leaves the field, and outside it steps a value down.
-            KeyCode::Left if editing => editing = false,
+            KeyCode::Left if state.editing => state.editing = false,
             KeyCode::Left
             | KeyCode::Char('a')
             | KeyCode::Char('A')
@@ -215,22 +403,7 @@ async fn burst_settings_loop(
             | KeyCode::Char('H')
             | KeyCode::Char('-')
             | KeyCode::Char('<')
-            if !editing => match cursor {
-                BURST_ROW_ATTEMPTS => attempts = cycle(attempts, false, BURST_MIN_ATTEMPTS, BURST_MAX_ATTEMPTS),
-                BURST_ROW_TIMEOUT => timeout_secs = timeout_secs.saturating_sub(1).max(BURST_MIN_TIMEOUT_SECS),
-                BURST_ROW_GAP => gap_ms = step_gap(gap_ms, false),
-                // The TLS axis has three values, so each direction steps it.
-                BURST_ROW_TLS => tls = flip_tls(tls, false),
-                // The ALPN axis has three values too, and the third one leaves
-                // TCP: `h3` runs over QUIC.
-                BURST_ROW_HTTP => alpn = flip_alpn(alpn, false),
-                BURST_ROW_PROFILES => {
-                    let next = (profile_index + PROFILE_CHOICES - 1) % PROFILE_CHOICES;
-                    profile_index = next;
-                    profiles = profiles_for_index(next, given);
-                }
-                _ => {}
-            },
+            if !state.editing => state.step_row(false),
             // Right enters the field, and outside it steps a value up.
             KeyCode::Right
             | KeyCode::Char('d')
@@ -239,30 +412,17 @@ async fn burst_settings_loop(
             | KeyCode::Char('L')
             | KeyCode::Char('+')
             | KeyCode::Char('>')
-            if !editing => match cursor {
-                BURST_ROW_DOMAIN => editing = true,
-                BURST_ROW_ATTEMPTS => attempts = cycle(attempts, true, BURST_MIN_ATTEMPTS, BURST_MAX_ATTEMPTS),
-                BURST_ROW_TIMEOUT => timeout_secs = (timeout_secs + 1).min(BURST_MAX_TIMEOUT_SECS),
-                BURST_ROW_GAP => gap_ms = step_gap(gap_ms, true),
-                BURST_ROW_TLS => tls = flip_tls(tls, true),
-                BURST_ROW_HTTP => alpn = flip_alpn(alpn, true),
-                BURST_ROW_PROFILES => {
-                    let next = (profile_index + 1) % PROFILE_CHOICES;
-                    profile_index = next;
-                    profiles = profiles_for_index(next, given);
-                }
-                _ => {}
-            },
-            KeyCode::Backspace if editing => {
-                text.pop();
-                edited = true;
+            if !state.editing => state.step_row(true),
+            KeyCode::Backspace if state.editing => {
+                state.text.pop();
+                state.edited = true;
             }
-            KeyCode::Delete if editing => {
-                text.clear();
-                edited = true;
+            KeyCode::Delete if state.editing => {
+                state.text.clear();
+                state.edited = true;
             }
-            KeyCode::Char(c) if editing => {
-                domain_push(&mut text, c, &mut edited);
+            KeyCode::Char(c) if state.editing => {
+                state.push_char(c);
             }
             _ => {}
         }
@@ -274,162 +434,6 @@ async fn burst_settings_loop(
 fn finish_burst_settings(mut settings: BurstSettings, initial: &BurstSettings) -> BurstSettings {
     settings.variant = initial.variant.clone();
     settings
-}
-
-/// Draws the settings screen from the editor's state. The arguments are
-/// positional and six of them are plain integers, so their order is the only
-/// thing keeping them apart: `cursor` (row) first, then `attempts` (requests per
-/// host), then the `u64`s `timeout_secs`/`gap_ms`, then `profile_index`
-/// (position in the fingerprint cycler) and `given` (the list the run was
-/// configured with, which is what that cycler's last position holds) before
-/// `domain_count` (targets in the list). A swap compiles and moves the marker to
-/// a different row than the value it edits, which no test can catch — the call
-/// site passes the loop's locals in exactly this order, and
-/// `burst_settings_rows` takes the same one minus the two frame counters.
-#[allow(clippy::too_many_arguments, reason = "the editor's state is the input loop's locals, passed in the documented order")]
-fn draw_burst_settings(
-    msg: &Messages,
-    lang: Language,
-    cursor: usize,
-    attempts: usize,
-    timeout_secs: u64,
-    gap_ms: u64,
-    tls: BurstTlsVersion,
-    alpn: BurstAlpn,
-    text: &str,
-    editing: bool,
-    profile_index: usize,
-    given: &[TlsFingerprint],
-    domain_count: usize,
-    prev_max: &mut usize,
-    drawn: &mut u16,
-) {
-    let rows = burst_settings_rows(
-        msg, lang, cursor, attempts, timeout_secs, gap_ms, tls, alpn, text, editing, profile_index,
-        given, domain_count,
-    );
-    frame_home(*drawn);
-    output_str(&frame_repaint(&rows, prev_max));
-    *drawn = rows.len() as u16;
-}
-
-/// Builds the settings screen's rows, borders and footer included. Pure, so the
-/// layout (a row never wider than the box, the prompt under the input box) is
-/// testable without a terminal. Takes the same positional order as
-/// `draw_burst_settings` (see there), minus `prev_max`/`drawn`.
-#[allow(clippy::too_many_arguments, reason = "same positional editor state as draw_burst_settings, minus the two frame counters")]
-fn burst_settings_rows(
-    msg: &Messages,
-    lang: Language,
-    cursor: usize,
-    attempts: usize,
-    timeout_secs: u64,
-    gap_ms: u64,
-    tls: BurstTlsVersion,
-    alpn: BurstAlpn,
-    text: &str,
-    editing: bool,
-    profile_index: usize,
-    given: &[TlsFingerprint],
-    domain_count: usize,
-) -> Vec<String> {
-    let label = |s: &str| format_bidi(s, lang);
-    let mark = |row: usize| if cursor == row { "►" } else { " " };
-    let field = |row: usize, name: &str, value: String| {
-        let name = if name.is_empty() {
-            String::new()
-        } else {
-            format!("{}:", name.trim_end_matches(':'))
-        };
-        format!("  {} {} {}", mark(row), pad_width(&label(&name), BURST_LABEL_WIDTH), value)
-    };
-    let steer = |row: usize, value: String| {
-        if cursor == row {
-            format!("\x1b[1;33m<\x1b[0m {} \x1b[1;33m>\x1b[0m", value)
-        } else {
-            format!("< {} >", value)
-        }
-    };
-
-    let mut lines: Vec<String> = Vec::with_capacity(8);
-    lines.push(field(BURST_ROW_ATTEMPTS, msg.burst_field_attempts, steer(BURST_ROW_ATTEMPTS, attempts.to_string())));
-    lines.push(field(BURST_ROW_TIMEOUT, msg.burst_field_timeout, steer(BURST_ROW_TIMEOUT, timeout_secs.to_string())));
-    // The unit of the value is translated, so the whole template comes from
-    // `Messages` (rule 6) instead of a format literal here.
-    let gap_value = msg.burst_gap_value.replacen("{}", &gap_ms.to_string(), 1);
-    lines.push(field(BURST_ROW_GAP, msg.burst_field_gap, steer(BURST_ROW_GAP, gap_value)));
-    // Canonical protocol tokens, never translated (rule 4).
-    lines.push(field(BURST_ROW_TLS, msg.burst_field_tls, steer(BURST_ROW_TLS, tls.token().to_string())));
-    lines.push(field(BURST_ROW_HTTP, msg.burst_field_http, steer(BURST_ROW_HTTP, alpn.token().to_string())));
-
-    // Domain: an input box whose own background carries the state — dark grey
-    // while the row is only selected (letters are still hotkeys), blue while it
-    // is being typed into (letters become text). The brackets and the pad are
-    // painted with the same background, so the box reads as one field instead of
-    // a color behind some text.
-    let domain_value = {
-        let (background, foreground, inner, visible) = if editing {
-            let shown = tail_of(text, BURST_INPUT_WIDTH - 1);
-            let visible = shown.chars().count() + 1;
-            (EDITING_BG, EDITING_FG, format!("{}\x1b[1;33m▏", shown), visible)
-        } else if text.is_empty() {
-            let placeholder = label(msg.burst_domain_placeholder);
-            // Translated text, so it is measured in display columns: a Chinese
-            // glyph is two of them, and counting characters left the box five
-            // columns wider than the panel in Chinese.
-            let visible = strip_ansi_len(&placeholder);
-            (IDLE_BG, IDLE_FG, placeholder, visible)
-        } else {
-            let shown = tail_of(text, BURST_INPUT_WIDTH);
-            let visible = shown.chars().count();
-            (IDLE_BG, TYPED_FG, shown, visible)
-        };
-        format!(
-            "{}{}[ {}{} ]\x1b[0m",
-            background,
-            foreground,
-            inner,
-            " ".repeat(BURST_INPUT_WIDTH.saturating_sub(visible))
-        )
-    };
-    lines.push(field(BURST_ROW_DOMAIN, msg.burst_field_domain, domain_value));
-    // The value column of the row above, so the prompt sits under the field.
-    lines.push(format!(
-        "{}{}\x1b[2m{} ({})\x1b[0m",
-        " ".repeat(4 + BURST_LABEL_WIDTH),
-        " ",
-        label(msg.burst_domain_default_hint),
-        domain_count
-    ));
-
-    // Profiles cycle like the main menu's fingerprint row: one value with its
-    // position, moved by the same keys. The first value is every shape at once —
-    // the run then puts one shape per row of the table — and the last is the list
-    // the run was configured with, which is the position the row opens on: what
-    // the row says is what Enter starts, whether that is one shape, all of them,
-    // or the names the CLI was given.
-    let profile_value = {
-        let name = if profile_index == PROFILE_GIVEN {
-            profile_list_label(given)
-        } else if profile_index == 0 {
-            label(msg.burst_profiles_all)
-        } else {
-            // Latin with the pinned version, like the table headers: the cycler
-            // names the exact shape the run will use (rule 4, never translated).
-            TlsFingerprint::ALL[profile_index - 1].display_label().to_string()
-        };
-        format!("{} \x1b[2m[{}/{}]\x1b[0m", name, profile_index + 1, PROFILE_CHOICES)
-    };
-    lines.push(field(BURST_ROW_PROFILES, msg.burst_field_profiles, profile_value));
-
-    // Same shared box as the menu: the settings screen used to carry its own
-    // copy of the border, the title pad and the per-row pad.
-    let mut rows: Vec<String> = panel_to_string(&format_bidi(msg.burst_settings_title, lang), &lines)
-        .lines()
-        .map(clean_output)
-        .collect();
-    rows.push(clean_output(&asc(&burst_hotkey_row(msg, lang, plain_mode()))));
-    rows
 }
 
 /// Applies one typed character to the domain box.
@@ -595,6 +599,25 @@ fn burst_hotkey_row(msg: &Messages, lang: Language, plain: bool) -> String {
 mod tests {
     use super::*;
     use crate::render::{BOX_WIDTH, strip_ansi, strip_ansi_len};
+
+    fn test_editor(given: &[TlsFingerprint]) -> BurstEditorState<'_> {
+        BurstEditorState {
+            cursor: BURST_ROW_DOMAIN,
+            attempts: 4,
+            timeout_secs: 8,
+            gap_ms: 20,
+            tls: BurstTlsVersion::Tls13And12,
+            alpn: BurstAlpn::Http2,
+            text: String::new(),
+            edited: true,
+            editing: false,
+            profile_index: 0,
+            profiles: given.to_vec(),
+            given,
+            domain_count: 35,
+        }
+    }
+
     /// The settings screen is a fixed-width box: every row must be exactly the
     /// box width, an inactive empty field prompts how to start typing, and the
     /// default it falls back to is printed on the line under it, in the value
@@ -603,7 +626,7 @@ mod tests {
     fn burst_settings_rows_align_and_prompt() {
         let msg = get_messages(Language::Ru);
 
-        let empty = burst_settings_rows(&msg, Language::Ru, BURST_ROW_DOMAIN, 4, 8, 20, BurstTlsVersion::Tls13And12, BurstAlpn::Http2, "", false, 0, &TlsFingerprint::DEFAULT_SET, 35);
+        let empty = test_editor(&TlsFingerprint::DEFAULT_SET).rows(&msg, Language::Ru);
         // The last row is the footer, which lives outside the box.
         for row in empty.iter().take(empty.len() - 1) {
             assert_eq!(strip_ansi_len(row), BOX_WIDTH, "{row:?}");
@@ -640,7 +663,13 @@ mod tests {
 
         // Typing replaces the prompt; the caret marks the active field, and the
         // row still fits the box.
-        let typed = burst_settings_rows(&msg, Language::Ru, BURST_ROW_DOMAIN, 4, 8, 20, BurstTlsVersion::Tls13And12, BurstAlpn::Http11, "www.google.com", true, 0, &TlsFingerprint::DEFAULT_SET, 35);
+        let typed = BurstEditorState {
+            alpn: BurstAlpn::Http11,
+            text: "www.google.com".to_string(),
+            editing: true,
+            ..test_editor(&TlsFingerprint::DEFAULT_SET)
+        }
+        .rows(&msg, Language::Ru);
         for row in typed.iter().take(typed.len() - 1) {
             assert_eq!(strip_ansi_len(row), BOX_WIDTH, "{row:?}");
         }
@@ -653,9 +682,13 @@ mod tests {
         // list plus one — and it is named with the version it reproduces, not
         // with the bare family.
         let chrome = [TlsFingerprint::Chrome107];
-        let single = burst_settings_rows(
-            &msg, Language::Ru, BURST_ROW_PROFILES, 4, 8, 20, BurstTlsVersion::Tls12Only, BurstAlpn::Http2, "", false, profile_index_of(&chrome), &chrome, 35,
-        );
+        let single = BurstEditorState {
+            cursor: BURST_ROW_PROFILES,
+            tls: BurstTlsVersion::Tls12Only,
+            profile_index: profile_index_of(&chrome),
+            ..test_editor(&chrome)
+        }
+        .rows(&msg, Language::Ru);
         let chrome_position = TlsFingerprint::ALL
             .iter()
             .position(|f| *f == TlsFingerprint::Chrome107)
@@ -675,12 +708,10 @@ mod tests {
     /// label past it pushes the right border out of line instead of wrapping.
     #[test]
     fn the_settings_box_fits_every_language() {
+        let state = test_editor(&TlsFingerprint::DEFAULT_SET);
         for lang in Language::ALL {
             let msg = get_messages(lang);
-            let rows = burst_settings_rows(
-                &msg, lang, BURST_ROW_DOMAIN, 4, 8, 20, BurstTlsVersion::Tls13And12,
-                BurstAlpn::Http2, "", false, 0, &TlsFingerprint::DEFAULT_SET, 35,
-            );
+            let rows = state.rows(&msg, lang);
             // The last row is the footer, which lives outside the box.
             for row in rows.iter().take(rows.len() - 1) {
                 assert_eq!(strip_ansi_len(row), BOX_WIDTH, "{lang:?}: {row:?}");
@@ -699,10 +730,12 @@ mod tests {
         assert_eq!(profile_index_of(&incoming), PROFILE_GIVEN, "a comma list has its own position");
         let chosen = profiles_for_index(profile_index_of(&incoming), &incoming);
         assert_eq!(chosen, incoming.to_vec(), "and the screen keeps it");
-        let rows = burst_settings_rows(
-            &msg, Language::Ru, BURST_ROW_PROFILES, 4, 8, 20, BurstTlsVersion::Tls13And12,
-            BurstAlpn::Http2, "", false, profile_index_of(&chosen), &incoming, 35,
-        );
+        let rows = BurstEditorState {
+            cursor: BURST_ROW_PROFILES,
+            profile_index: profile_index_of(&chosen),
+            ..test_editor(&incoming)
+        }
+        .rows(&msg, Language::Ru);
         for row in rows.iter().take(rows.len() - 1) {
             assert_eq!(strip_ansi_len(row), BOX_WIDTH, "{row:?}");
         }
@@ -718,10 +751,12 @@ mod tests {
         let defaults = TlsFingerprint::DEFAULT_SET.to_vec();
         assert_eq!(profile_index_of(&defaults), PROFILE_GIVEN, "the default set opens on itself");
         assert_eq!(profiles_for_index(PROFILE_GIVEN, &defaults), defaults);
-        let rows = burst_settings_rows(
-            &msg, Language::Ru, BURST_ROW_PROFILES, 4, 8, 20, BurstTlsVersion::Tls13And12,
-            BurstAlpn::Http2, "", false, PROFILE_GIVEN, &defaults, 35,
-        );
+        let rows = BurstEditorState {
+            cursor: BURST_ROW_PROFILES,
+            profile_index: PROFILE_GIVEN,
+            ..test_editor(&defaults)
+        }
+        .rows(&msg, Language::Ru);
         for row in rows.iter().take(rows.len() - 1) {
             assert_eq!(strip_ansi_len(row), BOX_WIDTH, "{row:?}");
         }
@@ -735,10 +770,12 @@ mod tests {
         let label = profile_list_label(&all);
         assert!(label.chars().count() <= PROFILE_LIST_CHARS, "{label:?}");
         assert!(label.contains('+'), "a truncated list counts the rest: {label:?}");
-        let rows = burst_settings_rows(
-            &msg, Language::Ru, BURST_ROW_PROFILES, 4, 8, 20, BurstTlsVersion::Tls13And12,
-            BurstAlpn::Http2, "", false, PROFILE_GIVEN, &all, 35,
-        );
+        let rows = BurstEditorState {
+            cursor: BURST_ROW_PROFILES,
+            profile_index: PROFILE_GIVEN,
+            ..test_editor(&all)
+        }
+        .rows(&msg, Language::Ru);
         for row in rows.iter().take(rows.len() - 1) {
             assert_eq!(strip_ansi_len(row), BOX_WIDTH, "{row:?}");
         }
@@ -861,21 +898,12 @@ mod tests {
     fn burst_domain_box_paints_its_state() {
         let msg = get_messages(Language::Ru);
         let box_row = |editing: bool, text: &str| {
-            burst_settings_rows(
-                &msg,
-                Language::Ru,
-                BURST_ROW_DOMAIN,
-                4,
-                8,
-                20,
-                BurstTlsVersion::Tls13And12,
-                BurstAlpn::Http2,
-                text,
+            BurstEditorState {
+                text: text.to_string(),
                 editing,
-                0,
-                &TlsFingerprint::DEFAULT_SET,
-                35,
-            )
+                ..test_editor(&TlsFingerprint::DEFAULT_SET)
+            }
+            .rows(&msg, Language::Ru)
             .into_iter()
             .find(|row| row.contains("[ ") && row.contains(" ]"))
             .expect("domain input box")
@@ -930,5 +958,38 @@ mod tests {
         );
         assert_eq!(confirmed.variant, Some(variant));
         assert_eq!(confirmed.attempts, 5);
+    }
+
+    /// Stepping each editor row and confirming through `BurstEditorState`
+    /// keeps the domain editing gate, profile cycler, and `initial.variant`
+    /// intact.
+    #[test]
+    fn burst_editor_state_steps_rows_and_finishes() {
+        let variant = dpi_core::net::fingerprint::HelloVariant::parse("+grease")
+            .expect("valid variant");
+        let initial = BurstSettings {
+            variant: Some(variant.clone()),
+            ..BurstSettings::default()
+        };
+        let mut state = BurstEditorState::new(&initial, 12, Some("old.example"));
+        assert!(!state.editing);
+
+        state.cursor = BURST_ROW_ATTEMPTS;
+        state.step_row(true);
+        assert_eq!(state.attempts, initial.attempts + 1);
+
+        state.cursor = BURST_ROW_DOMAIN;
+        state.step_row(false);
+        assert!(!state.editing, "Left never opens the domain box");
+        state.step_row(true);
+        assert!(state.editing, "Right opens the domain box");
+        for c in "https://new.example/x".chars() {
+            state.push_char(c);
+        }
+
+        let choice = state.finish(&initial);
+        assert_eq!(choice.domain.as_deref(), Some("new.example"));
+        assert_eq!(choice.settings.attempts, initial.attempts + 1);
+        assert_eq!(choice.settings.variant, Some(variant));
     }
 }

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use dpi_core::config::{
     base_dir, load_config,
 };
-use crate::i18n::{get_messages, legend_text, Language};
+use crate::i18n::{get_messages, legend_text, Language, Messages};
 use dpi_core::net::fingerprint::TlsFingerprint;
 use crate::update::{fetch_latest_version, version_badge_lang};
 use dpi_core::profile::RegionProfile;
@@ -25,7 +25,10 @@ use dpi_core::classify::Detail;
 use screens::{
     burst::burst_settings_menu,
     legend::{legend_loop, MenuAction},
-    main::{apply_interface, menu_until_something_to_run, run_interactive_menu, tui_available, MenuResult, VersionSlot},
+    main::{
+        apply_interface, menu_until_something_to_run, run_interactive_menu, tui_available,
+        MenuResult, MenuSelection, VersionSlot,
+    },
     post_run::{default_report_name, export_report, read_post_test_action, PostTestAction},
 };
 use runner::{
@@ -185,6 +188,106 @@ fn prescan_language() -> Language {
         None | Some("auto") => Language::autodetect(),
         Some(code) => Language::from_code(code).unwrap_or(Language::En),
     }
+}
+
+/// Mutable settings shared across the interactive menus and the run loop so
+/// every menu site applies a [`MenuSelection`] through one path.
+struct RunState {
+    tests: String,
+    preset: dpi_core::config::DomainPreset,
+    concurrency: usize,
+    ip_version: String,
+    tls_fingerprint: TlsFingerprint,
+    lang: Language,
+    msg: Messages,
+    domains: Vec<String>,
+    saved: state::SavedState,
+}
+
+fn check_ipv6_gate_with(
+    ip_version: &str,
+    ipv6_available: bool,
+    msg: &Messages,
+    json: bool,
+) -> bool {
+    if ip_version == "ipv6" && !ipv6_available {
+        // The refusal and its hint are operator text too: under `--json` they go
+        // to stderr rather than into the document's stream.
+        let error = format!("\x1b[31m{}\x1b[0m", msg.ipv6_not_configured);
+        let hint = format!("\x1b[2m{}\x1b[0m", msg.ipv6_switch_hint);
+        if json {
+            diagnostic_to_stderr(&error);
+            diagnostic_to_stderr(&hint);
+        } else {
+            println_out(&error);
+            println_out(&hint);
+        }
+        return false;
+    }
+    true
+}
+
+fn check_ipv6_gate(ip_version: &str, msg: &Messages, json: bool) -> bool {
+    check_ipv6_gate_with(ip_version, dpi_core::net::netinfo::ipv6_supported(), msg, json)
+}
+
+/// Applies a [`MenuSelection`] to the in-memory run state, `AppConfig`, and
+/// CLI preset without disk or global side effects.
+fn apply_selection_fields(
+    chosen: MenuSelection,
+    run: &mut RunState,
+    args: &mut args::CliArgs,
+    cfg: &mut dpi_core::config::AppConfig,
+) {
+    run.saved = state::SavedState::remember(&chosen);
+    // The preset row has the last word over `--preset`, the same way the
+    // interface row outranks `--iface`; the list itself is re-read below, so
+    // the choice reaches the probes and not just the next start.
+    args.preset = Some(chosen.preset.as_str().to_string());
+    run.preset = chosen.preset;
+    cfg.timeout = chosen.timeout;
+    cfg.max_concurrent = chosen.concurrency;
+    cfg.ip_version = chosen.ip_version.clone();
+    cfg.tls_fingerprint = chosen.tls_fingerprint.code().to_string();
+    run.tests = chosen.selected_tests;
+    run.concurrency = chosen.concurrency;
+    run.ip_version = chosen.ip_version;
+    run.tls_fingerprint = chosen.tls_fingerprint;
+    run.lang = chosen.language;
+    run.msg = get_messages(run.lang);
+}
+
+/// Applies a confirmed [`MenuSelection`] at every menu site: updates the
+/// process-wide interface bind, persists `state.json`, syncs all run/config
+/// fields, reloads the domain list for the chosen preset, and enforces the
+/// IPv6 availability gate when the selection runs probes.
+///
+/// Returns `false` when IPv6 was selected on an IPv4-only host (after printing
+/// the refusal and switch hint), so the caller can exit cleanly.
+fn apply_selection(
+    chosen: MenuSelection,
+    run: &mut RunState,
+    args: &mut args::CliArgs,
+    cfg: &mut dpi_core::config::AppConfig,
+    profile: RegionProfile,
+) -> bool {
+    // The row is what the user just chose, so it has the last word over
+    // `--iface`; `None` means the routing table and clears any target the flag
+    // had set. Before the fields move out of `chosen`.
+    apply_interface(&chosen);
+    apply_selection_fields(chosen, run, args, cfg);
+    state::save(&run.saved);
+    PANIC_LANG.store(lang_code(run.lang), std::sync::atomic::Ordering::Relaxed);
+    // Re-read through the same loader, which is also where `-d` and `--domains`
+    // still win.
+    run.domains = targets_or_exit(
+        load_domains(args, cfg, profile, run.preset, &run.msg),
+        run.msg.domains_load_failed,
+    );
+    if TestSelection::parse(&run.tests).only_legend {
+        return true;
+    }
+    check_ipv6_gate(&run.ip_version, &run.msg, args.json)
 }
 
 /// A target list the run was pointed at, or a stop.
@@ -349,7 +452,7 @@ async fn run() {
     // the system's. The file records a *choice*, so it outranks autodetection —
     // but not a flag typed for this run.
     let saved = state::load();
-    let mut lang = if args.lang == "auto" {
+    let lang = if args.lang == "auto" {
         saved.language.unwrap_or_else(Language::autodetect)
     } else {
         match Language::from_code(&args.lang) {
@@ -363,7 +466,7 @@ async fn run() {
             }
         }
     };
-    let mut msg = get_messages(lang);
+    let msg = get_messages(lang);
     PANIC_LANG.store(lang_code(lang), std::sync::atomic::Ordering::Relaxed);
     // A `--profile` that matches nothing used to pick the default region in
     // silence, and the region is not cosmetic: it names the target lists a run
@@ -393,7 +496,7 @@ async fn run() {
     // `--profile`: the default stands and the operator is told, through the same
     // generic wording. Nothing else reads the token, so the resolution happens
     // here and the loader takes the parsed value.
-    let mut preset = match args.preset.as_deref().and_then(dpi_core::config::DomainPreset::parse) {
+    let preset = match args.preset.as_deref().and_then(dpi_core::config::DomainPreset::parse) {
         Some(preset) => preset,
         None => {
             if let Some(asked) = &args.preset {
@@ -468,7 +571,7 @@ async fn run() {
         .try_init();
 
     // Domains / TCP targets / whitelist, loaded from the CLI args and the config.
-    let mut domains = targets_or_exit(load_domains(&args, &cfg, profile, preset, &msg), msg.domains_load_failed);
+    let domains = targets_or_exit(load_domains(&args, &cfg, profile, preset, &msg), msg.domains_load_failed);
     let tcp_items = targets_or_exit(load_tcp16_targets(&args, &cfg), msg.tcp16_load_failed);
     let whitelist_sni = load_whitelist_sni_list(&cfg, &msg);
     // Test 4 is unavailable without an SNI list, so warn when the list is empty.
@@ -589,7 +692,7 @@ async fn run() {
         print_out(&clean_output(&notice));
         return;
     }
-    let mut tests_str = if let Some(ref t) = args.tests {
+    let tests_str = if let Some(ref t) = args.tests {
         t.chars().filter(|c| ('0'..='8').contains(c)).collect::<String>()
     } else if !args.domain.is_empty() || args.domains.is_some() {
         "2".to_string()
@@ -604,21 +707,33 @@ async fn run() {
     // The menu's last choices sit between the flags and `config.yml`: a flag is
     // this run's word, the file is the last thing the user chose, and the config
     // is what the operator wrote down.
-    let mut concurrency = saved.concurrency.unwrap_or(cfg.max_concurrent);
+    let concurrency = saved.concurrency.unwrap_or(cfg.max_concurrent);
     // The menu's last timeout sits between the flags (there is none for it) and
     // `config.yml`: what the user last left the row on is this run's word.
     if let Some(secs) = saved.timeout() {
         cfg.timeout = secs;
     }
-    let mut ip_version = saved.ip_version().unwrap_or_else(|| cfg.ip_version.clone());
-    let mut tls_fingerprint = saved
+    let ip_version = saved.ip_version().unwrap_or_else(|| cfg.ip_version.clone());
+    let tls_fingerprint = saved
         .fingerprint
         .as_deref()
         .and_then(TlsFingerprint::parse)
         .unwrap_or_else(|| TlsFingerprint::from_config(&cfg));
 
+    let mut run = RunState {
+        tests: tests_str,
+        preset,
+        concurrency,
+        ip_version,
+        tls_fingerprint,
+        lang,
+        msg,
+        domains,
+        saved,
+    };
+
     // Initial badge: wait up to 4 s only in non-interactive mode
-    let mut badge = msg.checking_updates.to_string();
+    let mut badge = run.msg.checking_updates.to_string();
     if !is_interactive {
         let remaining = Duration::from_secs(4).saturating_sub(started.elapsed());
         let slot = Arc::clone(&version_slot);
@@ -639,7 +754,7 @@ async fn run() {
         if let Ok(g) = version_slot.lock()
             && let Some(latest) = &*g
         {
-            badge = version_badge_lang(latest.as_ref(), lang);
+            badge = version_badge_lang(latest.as_ref(), run.lang);
         }
     }
     if is_interactive {
@@ -647,47 +762,28 @@ async fn run() {
         if let Ok(g) = version_slot.lock()
             && let Some(ref latest) = *g
         {
-            badge = version_badge_lang(latest.as_ref(), lang);
+            badge = version_badge_lang(latest.as_ref(), run.lang);
         }
-        match run_interactive_menu(lang, profile, &cfg, &saved, &tests_str, &badge, &version_slot).await {
+        match run_interactive_menu(run.lang, profile, &cfg, &run.saved, &run.tests, &badge, &version_slot).await {
             MenuResult::Run(sel) => {
-                // The row is what the user just chose, so it has the last word
-                // over `--iface`; `None` means the routing table and clears any
-                // target the flag had set. Before the fields move out of `sel`.
-                apply_interface(&sel);
-                // The preset row has the last word over `--preset`, the same way
-                // the interface row outranks `--iface`; the list itself is re-read
-                // below, so the choice reaches the probes and not just the next
-                // start.
-                args.preset = Some(sel.preset.as_str().to_string());
-                preset = sel.preset;
-                state::save(&state::SavedState::remember(&sel));
-                cfg.timeout = sel.timeout;
-                tests_str = sel.selected_tests;
-                concurrency = sel.concurrency;
-                ip_version = sel.ip_version;
-                tls_fingerprint = sel.tls_fingerprint;
-                lang = sel.language;
-                msg = get_messages(lang);
+                if !apply_selection(sel, &mut run, &mut args, &mut cfg, profile) {
+                    return;
+                }
             }
             MenuResult::Quit => return,
         }
-        // The domains were read before the menu, and the preset row can change
-        // them: re-read through the same loader, which is also where `-d` and
-        // `--domains` still win.
-        domains = targets_or_exit(load_domains(&args, &cfg, profile, preset, &msg), msg.domains_load_failed);
         // Refresh badge after menu dwell time
         if let Ok(g) = version_slot.lock()
             && let Some(ref latest) = *g
         {
-            badge = version_badge_lang(latest.as_ref(), lang);
+            badge = version_badge_lang(latest.as_ref(), run.lang);
         }
     }
     let mut banner_done = is_interactive;
 
     // Non-interactive runs print the banner first, then the config line.
     if !args.json && !banner_done {
-        print_out(&render_banner(&msg, profile, &badge));
+        print_out(&render_banner(&run.msg, profile, &badge));
         banner_done = true;
     }
 
@@ -695,14 +791,14 @@ async fn run() {
     if !args.json {
         println_out(&format!(
             "\x1b[2m{}: \x1b[36m{}\x1b[0m\x1b[2m | {}: \x1b[36m{}\x1b[0m",
-            msg.menu_ip_version, ip_version, msg.menu_concurrency, concurrency
+            run.msg.menu_ip_version, run.ip_version, run.msg.menu_concurrency, run.concurrency
         ));
         if let Some(p) = cfg.effective_proxy() {
-            let proxy_label = msg.proxy_in_use;
+            let proxy_label = run.msg.proxy_in_use;
             println_out(&format!("\x1b[2m{}: \x1b[33m{}\x1b[0m", proxy_label, mask_proxy(p)));
         }
     }
-    let only_legend = TestSelection::parse(&tests_str).only_legend;
+    let only_legend = TestSelection::parse(&run.tests).only_legend;
     if only_legend {
         // Only `-t 7`, or the menu picking the legend and nothing else, gets
         // here. The screen's menu key leads back into the menu; without a
@@ -711,53 +807,30 @@ async fn run() {
         // legend goes to the diagnostic channel and the run stops where the loop
         // would have started.
         if args.json {
-            diagnostic_to_stderr(&legend_text(lang, &msg));
+            diagnostic_to_stderr(&legend_text(run.lang, &run.msg));
             return;
         }
-        match legend_loop(lang, &msg) {
+        match legend_loop(run.lang, &run.msg) {
             MenuAction::Menu if is_interactive => {
-                match menu_until_something_to_run(lang, profile, &cfg, &saved, &tests_str, &badge, &version_slot).await {
+                match menu_until_something_to_run(run.lang, profile, &cfg, &run.saved, &run.tests, &badge, &version_slot).await {
                     MenuResult::Run(chosen) => {
-                        apply_interface(&chosen);
-                        state::save(&state::SavedState::remember(&chosen));
-                        cfg.timeout = chosen.timeout;
-                        tests_str = chosen.selected_tests;
-                        args.preset = Some(chosen.preset.as_str().to_string());
-                        preset = chosen.preset;
-                        concurrency = chosen.concurrency;
-                        ip_version = chosen.ip_version;
-                        tls_fingerprint = chosen.tls_fingerprint;
-                        lang = chosen.language;
-                        msg = get_messages(lang);
+                        if !apply_selection(chosen, &mut run, &mut args, &mut cfg, profile) {
+                            return;
+                        }
                     }
                     MenuResult::Quit => return,
                 }
-                // The same re-read as the other menu sites: this path leaves the
-                // legend and runs what the menu chose, so a preset picked here
-                // has to reach the list those tests probe.
-                domains = targets_or_exit(load_domains(&args, &cfg, profile, preset, &msg), msg.domains_load_failed);
             }
             _ => return,
         }
     }
 
-    if ip_version == "ipv6" && !dpi_core::net::netinfo::ipv6_supported() {
-        // The refusal and its hint are operator text too: under `--json` they go
-        // to stderr rather than into the document's stream.
-        let error = format!("\x1b[31m{}\x1b[0m", msg.ipv6_not_configured);
-        let hint = format!("\x1b[2m{}\x1b[0m", msg.ipv6_switch_hint);
-        if args.json {
-            diagnostic_to_stderr(&error);
-            diagnostic_to_stderr(&hint);
-        } else {
-            println_out(&error);
-            println_out(&hint);
-        }
+    if !check_ipv6_gate(&run.ip_version, &run.msg, args.json) {
         return;
     }
-    cfg.ip_version = ip_version.clone();
+    cfg.ip_version = run.ip_version.clone();
     // Precedence: CLI flag > menu selection > config.yml value.
-    cfg.tls_fingerprint = tls_fingerprint.code().to_string();
+    cfg.tls_fingerprint = run.tls_fingerprint.code().to_string();
     if let Some(f) = &args.fingerprint {
         match TlsFingerprint::parse(f) {
             Some(fp) => cfg.tls_fingerprint = fp.code().to_string(),
@@ -765,7 +838,8 @@ async fn run() {
                 if !args.json {
                     eprintln!(
                         "{}",
-                        msg.warn_unknown_fingerprint
+                        run.msg
+                            .warn_unknown_fingerprint
                             .replacen("{}", f, 1)
                             .replacen("{}", &cfg.tls_fingerprint, 1)
                     );
@@ -774,14 +848,14 @@ async fn run() {
         }
     }
     if !args.json {
-        println_out(&render_fingerprint_header(TlsFingerprint::from_config(&cfg), &msg));
+        println_out(&render_fingerprint_header(TlsFingerprint::from_config(&cfg), &run.msg));
     }
 
     // Test 6 fires at its own shipped hosts: the two tests ask opposite questions
     // of a domain, and a site that is already blocked cannot tell whether the
     // connecting is what broke it.
-    let burst_plan_domains = targets_or_exit(load_burst_domains(&args, profile, &msg), msg.domains_load_failed);
-    let mut burst_plan = burst_plan_from_cli(&args, &burst_plan_domains, &msg);
+    let burst_plan_domains = targets_or_exit(load_burst_domains(&args, profile, &run.msg), run.msg.domains_load_failed);
+    let mut burst_plan = burst_plan_from_cli(&args, &burst_plan_domains, &run.msg);
     // The configured list, kept apart from what a run actually probes: the
     // settings screen shows its size as the meaning of an empty box, and an
     // empty box has to go back to it instead of reusing the host typed into a
@@ -789,7 +863,6 @@ async fn run() {
     let burst_defaults = burst_plan.targets.clone();
     let mut burst_domain: Option<String> = None;
     let result_path = args.output.clone();
-    let mut selection = tests_str.clone();
 
     loop {
         // Test 6 is destructive for its targets, so it asks for its own settings
@@ -802,7 +875,7 @@ async fn run() {
         // the run starts straight away with the flags it was given and the
         // defaults for everything they leave out.
         let settings_screen = !args.json
-            && selection.contains('6')
+            && run.tests.contains('6')
             && !burst_axes_given(&args)
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal()
@@ -813,7 +886,7 @@ async fn run() {
             // ignored. Empty means "the CLI/config list", and the count of that
             // list is printed under the field.
             match burst_settings_menu(
-                lang,
+                run.lang,
                 &burst_plan.settings,
                 burst_defaults.len(),
                 burst_domain.as_deref(),
@@ -827,8 +900,8 @@ async fn run() {
                         burst_targets_after_screen(&burst_defaults, burst_domain.as_deref());
                 }
                 None => {
-                    selection = selection.replace('6', "");
-                    if selection.is_empty() {
+                    run.tests = run.tests.replace('6', "");
+                    if run.tests.is_empty() {
                         // Test 6 was the only selection and its settings were
                         // cancelled: leave instead of printing an empty report.
                         println_out("");
@@ -839,19 +912,19 @@ async fn run() {
         }
         let mut emitter = Emitter { report: String::new(), json_mode: args.json };
         run_test_suite(
-            &selection,
-            concurrency,
+            &run.tests,
+            run.concurrency,
             &args,
             &cfg,
-            &domains,
+            &run.domains,
             &tcp_items,
             &whitelist_sni,
             &burst_plan,
-            &msg,
+            &run.msg,
             profile,
-            lang,
+            run.lang,
             &badge,
-            intercept_for(&intercept_slot, &ip_version).as_ref(),
+            intercept_for(&intercept_slot, &run.ip_version).as_ref(),
             banner_done,
             &mut emitter,
         )
@@ -861,7 +934,7 @@ async fn run() {
         if !args.json
             && let Some(ref out_path) = result_path
         {
-            export_report(out_path, &emitter.report, &msg);
+            export_report(out_path, &emitter.report, &run.msg);
         }
 
         if !is_interactive {
@@ -878,12 +951,12 @@ async fn run() {
         if plain_mode() {
             println_out(&format!(
                 "  [Enter] {}   [M] {}   [S] {}   [Q] {}",
-                msg.menu_control_repeat, msg.menu_control_menu, msg.menu_control_export, msg.menu_control_exit
+                run.msg.menu_control_repeat, run.msg.menu_control_menu, run.msg.menu_control_export, run.msg.menu_control_exit
             ));
         } else {
             println_out(&format!(
                 " \x1b[1;42;37m  Enter  \x1b[0m {}   \x1b[1;44;37m  M  \x1b[0m {}   \x1b[1;43;37m  S  \x1b[0m {}   \x1b[1;41;37m  Q  \x1b[0m {}",
-                msg.menu_control_repeat, msg.menu_control_menu, msg.menu_control_export, msg.menu_control_exit
+                run.msg.menu_control_repeat, run.msg.menu_control_menu, run.msg.menu_control_export, run.msg.menu_control_exit
             ));
         }
         println_out(&rule_str);
@@ -900,34 +973,16 @@ async fn run() {
                     if let Ok(g) = version_slot.lock()
                         && let Some(ref latest) = *g
                     {
-                        badge = version_badge_lang(latest.as_ref(), lang);
+                        badge = version_badge_lang(latest.as_ref(), run.lang);
                     }
-                    match menu_until_something_to_run(lang, profile, &cfg, &saved, &selection, &badge, &version_slot).await {
+                    match menu_until_something_to_run(run.lang, profile, &cfg, &run.saved, &run.tests, &badge, &version_slot).await {
                         MenuResult::Run(chosen) => {
-                            // Everything the first menu applies, in the same shape:
-                            // the run reads the local `ip_version` while the core
-                            // reads `cfg`, so a site that updates one and not the
-                            // other leaves that setting on whatever the first trip
-                            // chose. The interface (process-wide) and the IP version
-                            // were the two that did.
-                            apply_interface(&chosen);
-                            state::save(&state::SavedState::remember(&chosen));
-                            selection = chosen.selected_tests;
-                            args.preset = Some(chosen.preset.as_str().to_string());
-                            preset = chosen.preset;
-                            concurrency = chosen.concurrency;
-                            ip_version = chosen.ip_version.clone();
-                            cfg.ip_version = chosen.ip_version.clone();
-                            cfg.tls_fingerprint = chosen.tls_fingerprint.code().to_string();
-                            cfg.timeout = chosen.timeout;
-                            lang = chosen.language;
-                            msg = get_messages(lang);
+                            if !apply_selection(chosen, &mut run, &mut args, &mut cfg, profile) {
+                                return;
+                            }
                         }
                         MenuResult::Quit => return,
                     }
-                    // The same re-read as the first menu: a preset chosen here
-                    // must reach the repeat run, not only the next start.
-                    domains = targets_or_exit(load_domains(&args, &cfg, profile, preset, &msg), msg.domains_load_failed);
                     should_repeat = true;
                 }
                 PostTestAction::Export => {
@@ -940,7 +995,7 @@ async fn run() {
                         Some(p) => p.clone(),
                         None => base_dir().join(default_report_name()).to_string_lossy().into_owned(),
                     };
-                    export_report(&path, &emitter.report, &msg);
+                    export_report(&path, &emitter.report, &run.msg);
                 }
                 PostTestAction::Quit => return,
             }
@@ -949,7 +1004,7 @@ async fn run() {
     }
 
     if plain_mode() && is_interactive && std::io::stdin().is_terminal() {
-        println_out(msg.press_enter_to_exit);
+        println_out(run.msg.press_enter_to_exit);
         let mut s = String::new();
         let _ = std::io::stdin().read_line(&mut s);
     }
@@ -1112,6 +1167,55 @@ mod tests {
             sanitize_panic_text(raw),
             "panicked at src/foo.rs:1:1:\nmsg ok"
         );
+    }
+
+    /// Applying a menu selection must keep every run-state field and `AppConfig`
+    /// field in sync, and the IPv6 gate must reject IPv6 when the host lacks
+    /// IPv6 support while allowing IPv4 or supported IPv6.
+    #[test]
+    fn test_apply_selection_fields_and_ipv6_gate() {
+        let mut args = CliArgs::default();
+        let mut cfg = AppConfig::default();
+        let mut run = RunState {
+            tests: "123".to_string(),
+            preset: dpi_core::config::DomainPreset::Default,
+            concurrency: 50,
+            ip_version: "ipv4".to_string(),
+            tls_fingerprint: TlsFingerprint::Rustls,
+            lang: Language::En,
+            msg: get_messages(Language::En),
+            domains: Vec::new(),
+            saved: state::SavedState::default(),
+        };
+        let chosen = MenuSelection {
+            selected_tests: "24".to_string(),
+            ip_version: "ipv6".to_string(),
+            concurrency: 20,
+            timeout: 15.0,
+            language: Language::Ru,
+            tls_fingerprint: TlsFingerprint::Chrome146,
+            interface: Some("eth0".to_string()),
+            preset: dpi_core::config::DomainPreset::Youtube,
+        };
+        apply_selection_fields(chosen, &mut run, &mut args, &mut cfg);
+
+        assert_eq!(run.tests, "24");
+        assert_eq!(run.concurrency, 20);
+        assert_eq!(cfg.max_concurrent, 20);
+        assert_eq!(run.ip_version, "ipv6");
+        assert_eq!(cfg.ip_version, "ipv6");
+        assert_eq!(cfg.timeout, 15.0);
+        assert_eq!(run.tls_fingerprint, TlsFingerprint::Chrome146);
+        assert_eq!(cfg.tls_fingerprint, TlsFingerprint::Chrome146.code());
+        assert_eq!(run.lang, Language::Ru);
+        assert_eq!(run.msg.lang, Language::Ru);
+        assert_eq!(run.preset, dpi_core::config::DomainPreset::Youtube);
+        assert_eq!(args.preset.as_deref(), Some("youtube"));
+        assert_eq!(run.saved.interface.as_deref(), Some("eth0"));
+
+        assert!(!check_ipv6_gate_with("ipv6", false, &run.msg, true));
+        assert!(check_ipv6_gate_with("ipv6", true, &run.msg, true));
+        assert!(check_ipv6_gate_with("ipv4", false, &run.msg, true));
     }
 
 }
