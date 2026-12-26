@@ -2,12 +2,14 @@
 //! org name of an IP, used for the AS/Org column of test 0 and for the
 //! egress resolvers of test 1.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use tokio::time::timeout;
+use tracing::debug;
 
-use crate::dns::query_doh_txt;
+use crate::dns::{query_doh_txt, resolve_host};
+use crate::net::ggc::GgcNodeFacts;
 
 #[derive(Debug, Clone, Default)]
 pub struct IpCymruInfo {
@@ -55,10 +57,6 @@ async fn fetch_ip_cymru_chain(
 }
 fn split_txt_fields(txt: &str) -> Vec<&str> {
     txt.trim_matches('"').split('|').map(|s| s.trim()).collect()
-}
-
-fn parts_empty(txt: &str) -> bool {
-    split_txt_fields(txt).is_empty()
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -130,19 +128,18 @@ async fn fetch_ip_cymru_one(
     let txt_records = query_doh_txt(doh, &origin_query, timeout_dur).await.ok()?;
     let first_txt = txt_records.first()?;
     let (asn, subnet, country) = parse_cymru_origin(first_txt);
-    if parts_empty(first_txt) || asn.is_empty() {
+    if asn.is_empty() {
         return None;
     }
 
-    let mut org: Option<String> = None;
-    if !asn.is_empty() {
-        let as_query = format!("AS{}.asn.cymru.com", asn);
-        if let Ok(as_txts) = query_doh_txt(doh, &as_query, timeout_dur).await
-            && let Some(as_first) = as_txts.first()
-        {
-            org = Some(parse_cymru_as_name(as_first));
-        }
-    }
+    let as_query = format!("AS{}.asn.cymru.com", asn);
+    let org = if let Ok(as_txts) = query_doh_txt(doh, &as_query, timeout_dur).await
+        && let Some(as_first) = as_txts.first()
+    {
+        Some(parse_cymru_as_name(as_first))
+    } else {
+        None
+    };
 
     Some(IpCymruInfo {
         asn,
@@ -150,6 +147,56 @@ async fn fetch_ip_cymru_one(
         country,
         org,
     })
+}
+
+/// Resolves a GGC node `host` and looks its address up in Team Cymru, all
+/// inside `timeout_dur` — the caller's whole budget for the one node.
+///
+/// The address looked up is the IPv4 one when the name has both: the measured
+/// pairs are A records, and a node's AAAA is as likely to be Google's own
+/// network while its A sits inside the operator's prefix — the very distinction
+/// [`crate::net::ggc::placement`] reads. Nothing here fails: a name that does
+/// not resolve, an address Cymru does not know and a deadline that runs out
+/// before the answers do all come back as the same facts with the unfilled
+/// fields absent, which the `GGC:` line reads as a node it cannot place rather
+/// than as an error.
+pub async fn gather_node_facts(
+    host: &str,
+    doh_servers: &[String],
+    timeout_dur: Duration,
+) -> GgcNodeFacts {
+    let mut facts = GgcNodeFacts {
+        host: host.to_string(),
+        address: None,
+        asn: None,
+        org: None,
+    };
+    let gathered = timeout(timeout_dur, async {
+        let addrs = resolve_host(host, 443, timeout_dur).await.ok()?;
+        let address = addrs
+            .iter()
+            .map(SocketAddr::ip)
+            .find(IpAddr::is_ipv4)
+            .or_else(|| addrs.first().map(SocketAddr::ip))?;
+        Some((address, fetch_ip_cymru(&address, doh_servers, timeout_dur).await))
+    })
+    .await;
+    // Nothing answered inside the budget: the facts stay empty and the host is
+    // named in the log, because the line has no room for a second diagnostic.
+    let Ok(Some((address, cymru))) = gathered else {
+        debug!("GGC node {host}: no address inside the budget");
+        return facts;
+    };
+    facts.address = Some(address);
+    let Some(info) = cymru else {
+        debug!("GGC node {host}: address {address} without a Cymru answer");
+        return facts;
+    };
+    if !info.asn.is_empty() {
+        facts.asn = Some(info.asn);
+    }
+    facts.org = info.org.filter(|org| !org.is_empty());
+    facts
 }
 
 #[cfg(test)]
@@ -175,5 +222,22 @@ mod tests {
         assert_eq!(parse_cymru_as_name("\"LONELY\""), "LONELY");
         assert!(is_cymru_date("2024-01-31"));
         assert!(!is_cymru_date("EXAMPLE"));
+    }
+
+    /// The gatherer's contract: it has no failure mode. A name that cannot
+    /// resolve comes back as facts with nothing filled in — the `GGC:` line then
+    /// has no placement to print and says so, instead of the run ending on a
+    /// lookup that did not answer.
+    #[tokio::test]
+    async fn test_gather_leaves_facts_empty_rather_than_failing() {
+        let facts = gather_node_facts(
+            "no-such-node.invalid",
+            &["https://cloudflare-dns.com/dns-query".to_string()],
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(facts.host, "no-such-node.invalid");
+        assert!(!facts.answered());
+        assert_eq!((facts.address, facts.asn, facts.org), (None, None, None));
     }
 }

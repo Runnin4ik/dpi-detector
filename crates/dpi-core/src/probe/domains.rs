@@ -210,125 +210,14 @@ pub async fn check_domain_tls(
     let start = Instant::now();
     let total_timeout = Duration::from_secs_f64(cfg.timeout * 2.0);
     let stage = Arc::new(Mutex::new(ProbeStage::TcpConnect));
-    let addr = SocketAddr::new(target, 443);
 
-    let fut = async {
-        let tcp = match dial_tcp(&addr, Duration::from_secs_f64(cfg.timeout)).await {
-            Ok(stream) => stream,
-            Err(e) => {
-                let (status, detail) = e.verdict();
-                return (status, detail, 0usize, Detail::None);
-            }
-        };
-
-        // TLS handshake (the shape the leg asks for)
-        *stage.lock() = ProbeStage::TlsHandshake;
-        let profile = leg.profile(fingerprint);
-        let rustls_conn = RustlsConnector::from(profile);
-        let server_name = match crate::net::tls::server_name(domain) {
-            Ok(n) => n,
-            Err(e) => {
-                return (DpiStatus::Err, Detail::Other(format!("bad SNI: {}", e)), 0usize, Detail::None);
-            }
-        };
-        let tracker = crate::classify::DpiProbeTracker::new();
-        let probe_stream = crate::classify::DpiProbeStream::new(tcp, tracker.clone());
-        let tls_stream = match timeout(
-            Duration::from_secs_f64(cfg.timeout),
-            rustls_conn.connect(server_name, probe_stream),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => {
-                // The tracker reads the stream as it arrives and can name a
-                // verdict the connect error cannot; the classifier below reads
-                // the stack's own sentence. Either way the *kind* of a stack
-                // failure survives only in the raw text, which is what `-v`
-                // prints.
-                let tracked = {
-                    let st = tracker.state.lock();
-                    st.last_status
-                        .map(|status| (status, st.last_error_msg.clone().unwrap_or(Detail::RstHello)))
-                };
-                let msg = e.to_string();
-                tracing::debug!("TLS handshake failed for {domain}: {msg}");
-                let (status, detail) = match tracked {
-                    Some(verdict) => verdict,
-                    None => {
-                        // The one entry point both tests use: the same function,
-                        // the same inputs (message, OS code, error kind), so a
-                        // handshake that fails the same way reads the same word
-                        // here and on a DNS endpoint.
-                        let (status, detail) = classify_tls_error(
-                            ConnectionStage::TlsClientHelloSent,
-                            0,
-                            0,
-                            &msg,
-                            false,
-                            e.raw_os_error(),
-                            Some(e.kind()),
-                        );
-                        resolve_peer_version_mismatch(status, detail, leg.offers_tls12())
-                    }
-                };
-
-                // A profile advertises code points this stack cannot run — that
-                // is part of looking like the client it imitates — and a server
-                // may pick one. rustls words that as `PeerMisbehaved`, which reads
-                // as a peer that broke the protocol, while it is the offer's own
-                // limitation. Re-ask with the baseline hello, whose list this
-                // stack can complete, and report what the host answers.
-                if let Detail::StackFailure(kind) = &detail
-                    && kind.is_our_offer()
-                    && fingerprint != TlsFingerprint::Rustls
-                {
-                    let kind = *kind;
-                    tracing::debug!(
-                        "re-asking {domain} with the baseline hello: {msg} is the offer's limit"
-                    );
-                    let reask =
-                        Box::pin(check_domain_tls(domain, target, leg, TlsFingerprint::Rustls, cfg))
-                            .await;
-                    let (status, detail) = suite_reask_verdict(&reask, kind);
-                    return (status, detail, 0usize, Detail::None);
-                }
-                return (status, detail, 0usize, Detail::None);
-            }
-            Err(_) => {
-                return (DpiStatus::TlsDropped, Detail::TlsHandshakeTimeout, 0usize, Detail::None);
-            }
-        };
-
-        *stage.lock() = ProbeStage::TlsConnected;
-        // A browser-shaped hello that landed below 1.3 says nothing about 1.3 on
-        // its own: the peer may have no 1.3 at all, or something may have taken
-        // 1.3 out of the offer. The pinned re-ask separates the two, and the pair
-        // reports the re-ask's certificate mark — the browser-shaped handshake's
-        // own chain is what the `TLS1.2` column carries a moment later.
-        if leg == TlsLeg::Browser
-            && tls_stream.get_ref().1.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
-        {
-            let pinned =
-                Box::pin(check_domain_tls(domain, target, TlsLeg::Tls13Pinned, fingerprint, cfg))
-                    .await;
-            let (status, detail) = tls13_pair_verdict(&pinned);
-            return (status, detail, 0usize, pinned.cert);
-        }
-        // The chain this leg was shown, judged *after* the handshake: the probe
-        // hands rustls an insecure profile on purpose (the certificate is
-        // evidence here, not a gate), so this is the only place the row can learn
-        // that the answer came from a chain that is not the host's.
-        let cert = peer_cert_mark(tls_stream.get_ref().1, domain);
-        // Test 2 counts the bytes a connection carries before it is cut, so it
-        // never negotiates a Content-Encoding.
-        let (status, detail, bytes) =
-            check_http(tls_stream, domain, cfg, fingerprint, &stage, true).await;
-        (status, detail, bytes, cert)
-    };
-
-    match timeout(total_timeout, fut).await {
-        Ok((status, detail, _, cert)) => TlsCheck {
+    match timeout(
+        total_timeout,
+        check_domain_tls_inner(domain, target, leg, fingerprint, cfg, &stage),
+    )
+    .await
+    {
+        Ok((status, detail, cert)) => TlsCheck {
             status,
             detail,
             cert,
@@ -350,6 +239,164 @@ pub async fn check_domain_tls(
             TlsCheck { status, detail, cert: Detail::None, elapsed: start.elapsed().as_secs_f64() }
         }
     }
+}
+
+/// Inner leg runner sharing `stage` across recursive re-asks so an outer
+/// timeout classifies against the re-ask's live stage rather than the first
+/// leg's stale stage.
+async fn check_domain_tls_inner(
+    domain: &str,
+    target: IpAddr,
+    leg: TlsLeg,
+    fingerprint: TlsFingerprint,
+    cfg: &AppConfig,
+    stage: &Arc<Mutex<ProbeStage>>,
+) -> (DpiStatus, Detail, Detail) {
+    *stage.lock() = ProbeStage::TcpConnect;
+    let addr = SocketAddr::new(target, 443);
+
+    let tcp = match dial_tcp(&addr, Duration::from_secs_f64(cfg.timeout)).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            let (status, detail) = e.verdict();
+            return (status, detail, Detail::None);
+        }
+    };
+
+    // TLS handshake (the shape the leg asks for)
+    *stage.lock() = ProbeStage::TlsHandshake;
+    let profile = leg.profile(fingerprint);
+    let rustls_conn = RustlsConnector::from(profile);
+    let server_name = match crate::net::tls::server_name(domain) {
+        Ok(n) => n,
+        Err(e) => {
+            return (DpiStatus::Err, Detail::Other(format!("bad SNI: {}", e)), Detail::None);
+        }
+    };
+    let tracker = crate::classify::DpiProbeTracker::new();
+    tracker.set_stage(ConnectionStage::TcpConnected);
+    let probe_stream = crate::classify::DpiProbeStream::new(tcp, tracker.clone());
+    let tls_stream = match timeout(
+        Duration::from_secs_f64(cfg.timeout),
+        rustls_conn.connect(server_name, probe_stream),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            // The tracker reads the stream as it arrives and can name a
+            // verdict the connect error cannot; the classifier below reads
+            // the stack's own sentence. Either way the *kind* of a stack
+            // failure survives only in the raw text, which is what `-v`
+            // prints.
+            let (tracked, conn_stage, bytes_sent, bytes_recv) = {
+                let st = tracker.state.lock();
+                (
+                    st.last_status
+                        .map(|status| (status, st.last_error_msg.clone().unwrap_or(Detail::RstHello))),
+                    st.stage,
+                    st.bytes_sent,
+                    st.bytes_recv,
+                )
+            };
+            let msg = e.to_string();
+            tracing::debug!("TLS handshake failed for {domain}: {msg}");
+            let (status, detail) = match tracked {
+                Some(verdict) => verdict,
+                None => {
+                    // The one entry point both tests use: the same function,
+                    // the same inputs (message, OS code, error kind), so a
+                    // handshake that fails the same way reads the same word
+                    // here and on a DNS endpoint.
+                    let (status, detail) = classify_tls_error(
+                        conn_stage,
+                        bytes_sent,
+                        bytes_recv,
+                        &msg,
+                        false,
+                        e.raw_os_error(),
+                        Some(e.kind()),
+                    );
+                    resolve_peer_version_mismatch(status, detail, leg.offers_tls12())
+                }
+            };
+
+            // A profile advertises code points this stack cannot run — that
+            // is part of looking like the client it imitates — and a server
+            // may pick one. rustls words that as `PeerMisbehaved`, which reads
+            // as a peer that broke the protocol, while it is the offer's own
+            // limitation. Re-ask with the baseline hello, whose list this
+            // stack can complete, and report what the host answers.
+            if let Detail::StackFailure(kind) = &detail
+                && kind.is_our_offer()
+                && fingerprint != TlsFingerprint::Rustls
+            {
+                let kind = *kind;
+                tracing::debug!(
+                    "re-asking {domain} with the baseline hello: {msg} is the offer's limit"
+                );
+                let (reask_status, reask_detail, reask_cert) = Box::pin(check_domain_tls_inner(
+                    domain,
+                    target,
+                    leg,
+                    TlsFingerprint::Rustls,
+                    cfg,
+                    stage,
+                ))
+                .await;
+                let reask = TlsCheck {
+                    status: reask_status,
+                    detail: reask_detail,
+                    cert: reask_cert.clone(),
+                    elapsed: 0.0,
+                };
+                let (status, detail) = suite_reask_verdict(&reask, kind);
+                return (status, detail, reask_cert);
+            }
+            return (status, detail, Detail::None);
+        }
+        Err(_) => {
+            return (DpiStatus::TlsDropped, Detail::TlsHandshakeTimeout, Detail::None);
+        }
+    };
+
+    *stage.lock() = ProbeStage::TlsConnected;
+    // A browser-shaped hello that landed below 1.3 says nothing about 1.3 on
+    // its own: the peer may have no 1.3 at all, or something may have taken
+    // 1.3 out of the offer. The pinned re-ask separates the two, and the pair
+    // reports the re-ask's certificate mark — the browser-shaped handshake's
+    // own chain is what the `TLS1.2` column carries a moment later.
+    if leg == TlsLeg::Browser
+        && tls_stream.get_ref().1.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
+    {
+        let (pinned_status, pinned_detail, pinned_cert) = Box::pin(check_domain_tls_inner(
+            domain,
+            target,
+            TlsLeg::Tls13Pinned,
+            fingerprint,
+            cfg,
+            stage,
+        ))
+        .await;
+        let pinned = TlsCheck {
+            status: pinned_status,
+            detail: pinned_detail,
+            cert: pinned_cert.clone(),
+            elapsed: 0.0,
+        };
+        let (status, detail) = tls13_pair_verdict(&pinned);
+        return (status, detail, pinned_cert);
+    }
+    // The chain this leg was shown, judged *after* the handshake: the probe
+    // hands rustls an insecure profile on purpose (the certificate is
+    // evidence here, not a gate), so this is the only place the row can learn
+    // that the answer came from a chain that is not the host's.
+    let cert = peer_cert_mark(tls_stream.get_ref().1, domain);
+    // Test 2 counts the bytes a connection carries before it is cut, so it
+    // never negotiates a Content-Encoding.
+    let (status, detail, _bytes) =
+        check_http(tls_stream, domain, cfg, fingerprint, stage, true).await;
+    (status, detail, cert)
 }
 
 /// The certificate mark of one completed TLS leg: a certificate detail
@@ -536,7 +583,7 @@ pub async fn check_http_injection(
     let fut = async {
         let host_ip = match target {
             Some(ip) => ip,
-            None => match resolve_ip(domain_owned.as_str(), IpFamily::V4).await {
+            None => match resolve_ip(&parse_host(&domain_owned), IpFamily::from_config(&cfg.ip_version)).await {
                 Some(ip) => ip,
                 None => {
                     return HttpCheck::at(DpiStatus::DnsFail, Detail::DomainNotFound);
@@ -936,7 +983,7 @@ async fn probe_domain(
         let resolved = resolve_ip(&clean_domain, family).await;
         // IPv6 mode: an IPv4 fallback tells "IPv6 unsupported" from "not found".
         let v4_fallback = if resolved.is_none() && family == IpFamily::V6 {
-            resolve_ip(&domain, IpFamily::V4).await.is_some()
+            resolve_ip(&clean_domain, IpFamily::V4).await.is_some()
         } else {
             false
         };
@@ -1029,6 +1076,20 @@ fn start_quic(
     }))
 }
 
+/// Parses a DNS server address into a `SocketAddr`, bracketing bare IPv6
+/// literals via `SocketAddr::new` instead of `format!("{ip}:{port}")`.
+fn parse_dns_socket_addr(addr: &str, default_port: u16) -> Option<SocketAddr> {
+    let trimmed = addr.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, default_port));
+    }
+    trimmed.parse::<SocketAddr>().ok()
+}
+
 /// Silently collects provider stub IPs: queries the configured UDP resolvers (2 s
 /// timeout each, stopping at the first that answers) and keeps the IPs returned
 /// for at least `max(dns_stub_threshold, 2)` distinct domains.
@@ -1043,8 +1104,7 @@ pub async fn collect_stub_ips(
         if entry.is_empty() {
             continue;
         }
-        let server_ip = &entry[0];
-        let Ok(server_addr) = format!("{}:53", server_ip).parse::<SocketAddr>() else {
+        let Some(server_addr) = parse_dns_socket_addr(&entry[0], 53) else {
             continue;
         };
 
@@ -2235,5 +2295,33 @@ mod tests {
         assert_eq!(check.status, DpiStatus::RedirSuspect);
         assert_eq!(check.detail.code(), "redirect_to_host");
         assert!(!check.status.is_ok_status(), "a foreign redirect is not an OK");
+    }
+
+    /// Bare IPv6 resolver addresses failed `format!("{ip}:53").parse()` and
+    /// were silently skipped by `collect_stub_ips`; `SocketAddr::new` handles
+    /// both address families cleanly.
+    #[test]
+    fn test_parse_dns_socket_addr_accepts_ipv6_literals() {
+        assert_eq!(
+            parse_dns_socket_addr("192.0.2.53", 53),
+            Some("192.0.2.53:53".parse().unwrap())
+        );
+        assert_eq!(
+            parse_dns_socket_addr("2001:db8::53", 53),
+            Some("[2001:db8::53]:53".parse().unwrap())
+        );
+        assert_eq!(
+            parse_dns_socket_addr("[2001:db8::53]", 53),
+            Some("[2001:db8::53]:53".parse().unwrap())
+        );
+        assert_eq!(
+            parse_dns_socket_addr("[2001:db8::53]:5353", 53),
+            Some("[2001:db8::53]:5353".parse().unwrap())
+        );
+        assert_eq!(
+            parse_dns_socket_addr("192.0.2.53:5353", 53),
+            Some("192.0.2.53:5353".parse().unwrap())
+        );
+        assert_eq!(parse_dns_socket_addr("not-an-ip", 53), None);
     }
 }

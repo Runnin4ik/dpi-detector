@@ -141,35 +141,49 @@ fn d_concurrency_presets() -> Vec<usize> {
     vec![1, 5, 20, 50, 100]
 }
 
+// (name, patterns) — defaults mirror config.yml BYPASS_TOOLS.
+const DEFAULT_BYPASS_TOOLS: &[(&str, &[&str])] = &[
+    ("zapret", &["nfqws", "tpws", "zapret", "dvtws", "dbproxy", "winws"]),
+    ("GoodbyeDPI", &["goodbyedpi", "goodbye-dpi", "windivert"]),
+    ("ByeDPI", &["byedpi"]),
+    ("SpoofDPI", &["spoofdpi"]),
+    ("DPI-Blocker", &["dpi-blocker", "dpiblocker"]),
+    ("Green Tunnel", &["greentunnel", "green-tunnel"]),
+    ("PowerTunnel", &["powertunnel"]),
+    ("Hysteria2", &["hysteria"]),
+    ("TROJAN", &["trojan"]),
+    ("NaiveProxy", &["naive"]),
+    ("Wstunnel", &["wstunnel"]),
+    ("UDP2RAW", &["udp2raw"]),
+    ("dnscrypt-proxy", &["dnscrypt-proxy"]),
+    ("xray", &["xray"]),
+    ("FlClashX", &["flclashx", "flclashcore"]),
+    ("AmneziaWG", &["amneziawg"]),
+    ("Clash", &["mihomo", "clash-meta", "clash-verge", "clash_verge", "verge-mihomo"]),
+    ("sing-box", &["sing-box"]),
+    ("Hiddify", &["hiddify"]),
+    ("Tailscale", &["tailscale"]),
+    ("ZeroTier", &["zerotier"]),
+    ("Mullvad", &["mullvad"]),
+    ("WARP", &["warp-svc", "cloudflarewarp"]),
+    ("NordVPN", &["nordvpn"]),
+];
+
 fn d_bypass_tools() -> Vec<Vec<serde_json::Value>> {
-    // (name, [patterns]) — defaults mirror config.yml BYPASS_TOOLS
-    let raw = r#"
-- ["zapret", ["nfqws", "tpws", "zapret", "dvtws", "dbproxy", "winws"]]
-- ["GoodbyeDPI", ["goodbyedpi", "goodbye-dpi", "windivert"]]
-- ["ByeDPI", ["byedpi"]]
-- ["SpoofDPI", ["spoofdpi"]]
-- ["DPI-Blocker", ["dpi-blocker", "dpiblocker"]]
-- ["Green Tunnel", ["greentunnel", "green-tunnel"]]
-- ["PowerTunnel", ["powertunnel"]]
-- ["Hysteria2", ["hysteria"]]
-- ["TROJAN", ["trojan"]]
-- ["NaiveProxy", ["naive"]]
-- ["Wstunnel", ["wstunnel"]]
-- ["UDP2RAW", ["udp2raw"]]
-- ["dnscrypt-proxy", ["dnscrypt-proxy"]]
-- ["xray", ["xray"]]
-- ["FlClashX", ["flclashx", "flclashcore"]]
-- ["AmneziaWG", ["amneziawg"]]
-- ["Clash", ["mihomo", "clash-meta", "clash-verge", "clash_verge", "verge-mihomo"]]
-- ["sing-box", ["sing-box"]]
-- ["Hiddify", ["hiddify"]]
-- ["Tailscale", ["tailscale"]]
-- ["ZeroTier", ["zerotier"]]
-- ["Mullvad", ["mullvad"]]
-- ["WARP", ["warp-svc", "cloudflarewarp"]]
-- ["NordVPN", ["nordvpn"]]
-"#;
-    serde_saphyr::from_str(raw).unwrap_or_default()
+    DEFAULT_BYPASS_TOOLS
+        .iter()
+        .map(|(name, patterns)| {
+            vec![
+                serde_json::Value::String((*name).to_string()),
+                serde_json::Value::Array(
+                    patterns
+                        .iter()
+                        .map(|p| serde_json::Value::String((*p).to_string()))
+                        .collect(),
+                ),
+            ]
+        })
+        .collect()
 }
 
 fn d_dns_known_resolver_names() -> Vec<String> {
@@ -377,7 +391,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub proxy_url: Option<String>,
     /// Legacy alias: CLI --proxy writes here; holds the same value as proxy_url.
-    #[serde(default)]
+    #[serde(skip)]
     pub proxy: Option<String>,
     /// Seconds one phase of a probe waits, for every category that speaks to a
     /// peer: the connection, the reply that follows it, and the QUIC Initial's
@@ -485,16 +499,16 @@ pub struct AppConfig {
     pub ip4_lookup_urls: Vec<String>,
     #[serde(default = "d_ip6_lookup_urls")]
     pub ip6_lookup_urls: Vec<String>,
-    #[serde(default = "d_domains_file")]
+    #[serde(skip, default = "d_domains_file")]
     pub domains_file: String,
-    #[serde(default = "d_tcp16_file")]
+    #[serde(skip, default = "d_tcp16_file")]
     pub tcp16_file: String,
-    #[serde(default = "d_whitelist_sni_file")]
+    #[serde(skip, default = "d_whitelist_sni_file")]
     pub whitelist_sni_file: String,
     /// Hosts whose endpoint serves no HTTP/3 (`quic_unsupported.txt`): test 2
     /// does not probe their QUIC column and the summary counts the column out of
     /// the rows that can answer it.
-    #[serde(default = "d_quic_unsupported_file")]
+    #[serde(skip, default = "d_quic_unsupported_file")]
     pub quic_unsupported_file: String,
     #[serde(default)]
     pub debug: bool,
@@ -592,6 +606,10 @@ impl Default for AppConfig {
     }
 }
 
+// Accepted `config.yml` keys. `WSAE*`, `ASN_CACHE_FILE`, `PIN_CACHE_MAX`, and
+// `PIN_CACHE_TTL` remain in this table for backward compatibility with the
+// shipped `data/config.yml` and legacy configs (Rust uses compile-time/OS
+// constants instead of reading them into `AppConfig`).
 const KNOWN_KEYS: &[&str] = &[
     "MAX_CONCURRENT", "IP_VERSION", "TLS_FINGERPRINT", "PROXY_URL", "TIMEOUT",
     "POOL_TIMEOUT", "STUB_IPS_TIMEOUT", "TCP_BLOCK_MIN_KB", "TCP_BLOCK_MAX_KB",
@@ -670,12 +688,15 @@ fn sanitize_mapping(
                 v.as_u64().is_some_and(|p| (1..=65535).contains(&p))
             }
             "DNS_STUB_THRESHOLD" => v.as_u64().is_some_and(|t| (1..=50).contains(&t)),
+            "GGC_SCAN_PREFIX" => {
+                v.as_u64().is_some_and(|p| p == 0 || (20..=30).contains(&p))
+            }
             "TIMEOUT" | "POOL_TIMEOUT" | "STUB_IPS_TIMEOUT"
             | "DNS_CHECK_TIMEOUT" | "DNS_AVAILABILITY_TIMEOUT" | "FAT_CONNECT_TIMEOUT"
             | "FAT_READ_TIMEOUT" | "FAT_CHUNK_DELAY" | "TELEGRAM_MEDIA_SIZE_MB"
             | "TELEGRAM_UPLOAD_SIZE_MB" | "TELEGRAM_STALL_TIMEOUT" | "TELEGRAM_TOTAL_TIMEOUT"
             | "TELEGRAM_DC_PING_TIMEOUT" => {
-                if !is_num(v) || v.as_f64().is_none_or(|f| f <= 0.0) {
+                if !is_num(v) || v.as_f64().is_none_or(|f| !f.is_finite() || f <= 0.0) {
                     false
                 } else {
                     // Normalize ints (e.g. `TIMEOUT: 15`) to f64 so the
@@ -695,7 +716,7 @@ fn sanitize_mapping(
             // built-in default survives and `user_agent_for` falls back to the
             // fingerprint's own UA. A valid value still wins over that default.
             "USER_AGENT" => v.as_str().is_some_and(valid_header_value),
-            "FAT_DEFAULT_SNI" | "TELEGRAM_MEDIA_URL" | "TELEGRAM_UPLOAD_IP"
+            "TLS_FINGERPRINT" | "FAT_DEFAULT_SNI" | "TELEGRAM_MEDIA_URL" | "TELEGRAM_UPLOAD_IP"
             | "GGC_SPEED_VIDEO_ID" => {
                 v.as_str().is_some()
             }
@@ -718,10 +739,20 @@ fn sanitize_mapping(
                 }
                 _ => false,
             },
+            // Positive integer lists: keep values >= 1 that fit in `usize`;
+            // reject non-arrays or arrays with no valid entries so the default
+            // presets survive.
+            "CONCURRENCY_PRESETS" => match v {
+                serde_json::Value::Array(seq) => {
+                    seq.retain(|e| e.as_u64().is_some_and(|n| n >= 1 && usize::try_from(n).is_ok()));
+                    !seq.is_empty()
+                }
+                _ => false,
+            },
             // String lists: keep string elements only; a non-string element is
             // dropped from the sequence, not treated as a fatal error.
             "DNS_CHECK_DOMAINS" | "DNS_AVAILABILITY_DOMAINS" | "DNS_KNOWN_RESOLVER_NAMES"
-            | "DNS_HIJACK_EXEMPT_RESOLVERS"
+            | "DNS_HIJACK_EXEMPT_RESOLVERS" | "GGC_CONTROL_HOSTS"
             | "CYMRU_DOH_SERVERS" | "IP4_LOOKUP_URLS" | "IP6_LOOKUP_URLS" | "IP_LOOKUP_URLS" => {
                 match v {
                     serde_json::Value::Array(seq) => {
@@ -731,21 +762,10 @@ fn sanitize_mapping(
                     _ => false,
                 }
             }
-            // Pair lists: keep [str, str, ...] rows with ≥2 columns.
-            "DNS_UDP_SERVERS" => match v {
-                serde_json::Value::Array(rows) => {
-                    let before = rows.len();
-                    rows.retain(|r| matches!(r, serde_json::Value::Array(cols) if valid_pair_row(cols)));
-                    if rows.len() != before {
-                        warnings.push(ConfigWarning::SkippedRows { key: key.clone() });
-                    }
-                    true
-                }
-                _ => false,
-            },
-            // Same shape, but `telegram_dc_list` reads these rows: a dropped row
-            // would silently lose a DC, so the key is named instead.
-            "TELEGRAM_DCS" => match v {
+            // Pair lists: keep [str, str, ...] rows with ≥2 columns, warning if
+            // any row was dropped so a hand-edited DNS server or Telegram DC
+            // cannot vanish in silence.
+            "DNS_UDP_SERVERS" | "TELEGRAM_DCS" => match v {
                 serde_json::Value::Array(rows) => {
                     let before = rows.len();
                     rows.retain(|r| matches!(r, serde_json::Value::Array(cols) if valid_pair_row(cols)));
@@ -787,29 +807,29 @@ impl AppConfig {
     /// warnings; a parse error, a non-mapping root, or a mapping serde rejects
     /// after the sanitizer has run is recorded in `config_load_error` instead —
     /// never swallowed, because the fallback is the whole built-in config.
-    /// A configuration with every field at its serde default. Every field of
-    /// this struct carries a default, so an empty mapping parses — a failure
-    /// here would be a bug in the struct definition, not in the input.
-    fn defaults() -> Self {
-        serde_json::from_str("{}").expect("an empty mapping parses into the serde defaults")
-    }
-
     #[must_use = "the returned config carries the sanitized values and every collected warning"]
     pub fn from_yaml_str(content: &str) -> Self {
-        let value: serde_json::Value = match serde_saphyr::from_str(content) {
+        // YAML 1.2 Core booleans only (`true`/`false`), so unquoted YAML 1.1
+        // strings like `yes`/`no`/`on`/`off` stay strings instead of turning
+        // into booleans.
+        let mut opts = serde_saphyr::Options::default();
+        opts.strict_booleans = true;
+        let value: serde_json::Value = match serde_saphyr::from_str_with_options(content, opts) {
             Ok(v) => v,
             Err(e) => {
-                let mut cfg = Self::defaults();
-                cfg.config_load_error = Some(format!("config.yml parse error: {}", e));
-                return cfg;
+                return Self {
+                    config_load_error: Some(format!("config.yml parse error: {}", e)),
+                    ..Self::default()
+                };
             }
         };
         let mut mapping = match value.as_object() {
             Some(m) => m.clone(),
             None => {
-                let mut cfg = Self::defaults();
-                cfg.config_load_error = Some("config.yml root is not a mapping".to_string());
-                return cfg;
+                return Self {
+                    config_load_error: Some("config.yml root is not a mapping".to_string()),
+                    ..Self::default()
+                };
             }
         };
 
@@ -855,10 +875,10 @@ impl AppConfig {
                 // shipped ones. Recording the reason is what keeps that from
                 // being silent: without it the operator reads "one row skipped"
                 // while their proxy, timeouts and server lists are gone.
-                let mut cfg = Self::defaults();
-                cfg.config_load_error =
-                    Some(format!("config.yml could not be applied: {}", e));
-                cfg
+                Self {
+                    config_load_error: Some(format!("config.yml could not be applied: {}", e)),
+                    ..Self::default()
+                }
             }
         };
         cfg.config_warnings = warnings;
@@ -867,6 +887,35 @@ impl AppConfig {
     }
 
     fn clamp(&mut self) {
+        // Upper bound on any timeout/delay so `Duration::from_secs_f64` (and
+        // callers computing `timeout * 2.0 + 3.0` or `Instant::now() + dur`)
+        // can never panic on NaN, infinity, negative, or overflowing floats.
+        const MAX_TIMEOUT_SECS: f64 = 3600.0;
+        let sanitize_timeout = |val: &mut f64, default: f64| {
+            if !val.is_finite() || *val <= 0.0 {
+                *val = default;
+            } else if *val > MAX_TIMEOUT_SECS {
+                *val = MAX_TIMEOUT_SECS;
+            }
+        };
+        sanitize_timeout(&mut self.timeout, d_timeout());
+        sanitize_timeout(&mut self.pool_timeout, d_pool_timeout());
+        sanitize_timeout(&mut self.stub_ips_timeout, d_stub_ips_timeout());
+        sanitize_timeout(&mut self.fat_connect_timeout, d_fat_connect_timeout());
+        sanitize_timeout(&mut self.fat_read_timeout, d_fat_read_timeout());
+        sanitize_timeout(&mut self.dns_check_timeout, d_dns_check_timeout());
+        sanitize_timeout(&mut self.dns_availability_timeout, d_dns_availability_timeout());
+        sanitize_timeout(&mut self.fat_chunk_delay, d_fat_chunk_delay());
+        sanitize_timeout(&mut self.telegram_stall_timeout, d_telegram_stall_timeout());
+        sanitize_timeout(&mut self.telegram_total_timeout, d_telegram_total_timeout());
+        sanitize_timeout(&mut self.telegram_dc_ping_timeout, d_telegram_dc_ping_timeout());
+        if !self.telegram_media_size_mb.is_finite() || self.telegram_media_size_mb <= 0.0 {
+            self.telegram_media_size_mb = d_telegram_media_size_mb();
+        }
+        if !self.telegram_upload_size_mb.is_finite() || self.telegram_upload_size_mb <= 0.0 {
+            self.telegram_upload_size_mb = d_telegram_upload_size_mb();
+        }
+
         // These resets keep their integer types instead of parsing into
         // `NonZero*`: a zero here is a legitimate input — an operator typo —
         // whose whole point is to be named and recovered from, which the
@@ -904,6 +953,12 @@ impl AppConfig {
         }
         if self.fat_chunk_size < 1 {
             self.fat_chunk_size = 4000;
+        }
+        if self.tcp_block_min_kb > self.tcp_block_max_kb {
+            std::mem::swap(&mut self.tcp_block_min_kb, &mut self.tcp_block_max_kb);
+        }
+        if self.ggc_scan_prefix != 0 && !(20..=30).contains(&self.ggc_scan_prefix) {
+            self.ggc_scan_prefix = d_ggc_scan_prefix();
         }
     }
 
@@ -1621,5 +1676,135 @@ mod tests {
         assert_eq!(burst.len(), shipped_burst, "every shipped burst target survives cleaning");
         let cfg = AppConfig::from_yaml_str(EMBEDDED_CONFIG_YML);
         assert_eq!(cfg.availability_servers().len(), 120);
+    }
+
+    /// Non-finite, non-positive, or huge `f64` timeouts/delays must never
+    /// reach `Duration::from_secs_f64` (which panics on NaN, infinity, negative
+    /// values, or `u64::MAX` overflow); inverted TCP16 bounds and out-of-range
+    /// `ggc_scan_prefix` values are also normalized by `clamp()`.
+    #[test]
+    fn test_clamp_sanitizes_non_finite_and_invalid_timeouts() {
+        let mut cfg = AppConfig {
+            timeout: f64::NAN,
+            pool_timeout: f64::INFINITY,
+            stub_ips_timeout: f64::NEG_INFINITY,
+            fat_connect_timeout: -5.0,
+            fat_read_timeout: 0.0,
+            dns_check_timeout: 1e30,
+            dns_availability_timeout: f64::NAN,
+            fat_chunk_delay: -0.1,
+            telegram_stall_timeout: f64::INFINITY,
+            telegram_total_timeout: 0.0,
+            telegram_dc_ping_timeout: -2.0,
+            telegram_media_size_mb: f64::NAN,
+            telegram_upload_size_mb: -1.0,
+            tcp_block_min_kb: 40,
+            tcp_block_max_kb: 12,
+            ggc_scan_prefix: 16,
+            ..AppConfig::default()
+        };
+
+        cfg.clamp();
+
+        for secs in [
+            cfg.timeout,
+            cfg.pool_timeout,
+            cfg.stub_ips_timeout,
+            cfg.fat_connect_timeout,
+            cfg.fat_read_timeout,
+            cfg.dns_check_timeout,
+            cfg.dns_availability_timeout,
+            cfg.fat_chunk_delay,
+            cfg.telegram_stall_timeout,
+            cfg.telegram_total_timeout,
+            cfg.telegram_dc_ping_timeout,
+        ] {
+            assert!(secs.is_finite() && secs > 0.0 && secs <= 3600.0, "bad timeout: {secs}");
+            let _ = std::time::Duration::from_secs_f64(secs * 2.0 + 3.0);
+        }
+        assert_eq!(cfg.timeout, d_timeout());
+        assert_eq!(cfg.dns_check_timeout, 3600.0);
+        assert_eq!(cfg.telegram_media_size_mb, d_telegram_media_size_mb());
+        assert_eq!(cfg.telegram_upload_size_mb, d_telegram_upload_size_mb());
+        assert_eq!((cfg.tcp_block_min_kb, cfg.tcp_block_max_kb), (12, 40));
+        assert_eq!(cfg.ggc_scan_prefix, 0);
+    }
+
+    /// Mistyped `TLS_FINGERPRINT`, `GGC_SCAN_PREFIX`, `GGC_CONTROL_HOSTS`, and
+    /// `CONCURRENCY_PRESETS` must be dropped individually by `sanitize_mapping`
+    /// with `InvalidValue` warnings rather than failing deserialization of the
+    /// whole file.
+    #[test]
+    fn test_sanitize_mapping_covers_fingerprint_ggc_and_presets() {
+        let yaml = concat!(
+            "MAX_CONCURRENT: 25\n",
+            "TLS_FINGERPRINT: 123\n",
+            "GGC_SCAN_PREFIX: 300\n",
+            "GGC_CONTROL_HOSTS: \"not-a-list\"\n",
+            "CONCURRENCY_PRESETS: []\n",
+        );
+        let cfg = AppConfig::from_yaml_str(yaml);
+        assert!(cfg.config_load_error.is_none(), "{:?}", cfg.config_load_error);
+        assert_eq!(cfg.max_concurrent, 25, "other keys in the file survive");
+        assert_eq!(cfg.tls_fingerprint, d_tls_fingerprint());
+        assert_eq!(cfg.ggc_scan_prefix, 0);
+        assert!(cfg.ggc_control_hosts.is_empty());
+        assert_eq!(cfg.concurrency_presets, d_concurrency_presets());
+        for key in ["TLS_FINGERPRINT", "GGC_SCAN_PREFIX", "GGC_CONTROL_HOSTS", "CONCURRENCY_PRESETS"] {
+            assert!(
+                cfg.config_warnings.contains(&ConfigWarning::InvalidValue { key: key.to_string() }),
+                "missing InvalidValue for {key}: {:?}",
+                cfg.config_warnings
+            );
+        }
+
+        // Valid values pass cleanly without warnings.
+        let valid = concat!(
+            "TLS_FINGERPRINT: chrome146\n",
+            "GGC_SCAN_PREFIX: 24\n",
+            "GGC_CONTROL_HOSTS: [\"r1.example.googlevideo.com\"]\n",
+            "CONCURRENCY_PRESETS: [2, 10, 40]\n",
+        );
+        let cfg = AppConfig::from_yaml_str(valid);
+        assert!(cfg.config_load_error.is_none(), "{:?}", cfg.config_load_error);
+        assert!(cfg.config_warnings.is_empty(), "{:?}", cfg.config_warnings);
+        assert_eq!(cfg.tls_fingerprint, "chrome146");
+        assert_eq!(cfg.ggc_scan_prefix, 24);
+        assert_eq!(cfg.ggc_control_hosts, vec!["r1.example.googlevideo.com"]);
+        assert_eq!(cfg.concurrency_presets, vec![2, 10, 40]);
+    }
+
+    /// YAML 1.2 strict booleans: unquoted `yes`/`no`/`on`/`off` stay strings
+    /// instead of silently coercing to booleans, while `true`/`false` work.
+    #[test]
+    fn test_strict_booleans_keeps_yaml_11_words_as_strings() {
+        let yaml = "GGC_SPEED_VIDEO_ID: yes\nFAT_DEFAULT_SNI: off\nDEBUG: true\n";
+        let cfg = AppConfig::from_yaml_str(yaml);
+        assert!(cfg.config_load_error.is_none(), "{:?}", cfg.config_load_error);
+        assert!(cfg.config_warnings.is_empty(), "{:?}", cfg.config_warnings);
+        assert_eq!(cfg.ggc_speed_video_id, "yes");
+        assert_eq!(cfg.fat_default_sni, "off");
+        assert!(cfg.debug);
+
+        // `DEBUG: yes` is a string under YAML 1.2, so `DEBUG` rejects it.
+        let cfg = AppConfig::from_yaml_str("DEBUG: yes\n");
+        assert!(!cfg.debug);
+        assert!(cfg.config_warnings.contains(&ConfigWarning::InvalidValue { key: "DEBUG".to_string() }));
+    }
+
+    /// Internal/CLI-only fields (`proxy`, `*_file`) are skipped by serde:
+    /// unexpected YAML entries warn as unknown keys without aborting load,
+    /// and the fields retain their built-in defaults.
+    #[test]
+    fn test_skipped_fields_ignore_yaml_and_keep_defaults() {
+        let yaml = "MAX_CONCURRENT: 15\nPROXY: 123\nDOMAINS_FILE: 456\n";
+        let cfg = AppConfig::from_yaml_str(yaml);
+        assert!(cfg.config_load_error.is_none(), "{:?}", cfg.config_load_error);
+        assert_eq!(cfg.max_concurrent, 15);
+        assert_eq!(cfg.proxy, None);
+        assert_eq!(cfg.domains_file, "domains.txt");
+        assert_eq!(cfg.tcp16_file, "tcp16.json");
+        assert_eq!(cfg.whitelist_sni_file, "whitelist_sni.txt");
+        assert_eq!(cfg.quic_unsupported_file, "quic_unsupported.txt");
     }
 }

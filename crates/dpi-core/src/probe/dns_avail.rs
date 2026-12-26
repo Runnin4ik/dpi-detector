@@ -39,12 +39,36 @@ use crate::probe::domains::fake_ip_type;
 /// warmup would spend half the probe cap before the first real query.
 const DOH_WARMUP: Duration = Duration::from_millis(1500);
 
-/// Whether a query that starts now, with a full `window` ahead of it, still
-/// fits in the probe's `budget` (seconds). When it does not, the probe stops
-/// starting new work: the outer cap cancels the whole future and takes every
-/// answer collected so far with it, so a partial result beats a cancelled one.
+/// Whether a query that starts now, with `window` ahead of it, still fits in
+/// the probe's `budget` (seconds).
 fn fits_in_budget(elapsed: Duration, window: Duration, budget_secs: f64) -> bool {
     elapsed.as_secs_f64() + window.as_secs_f64() <= budget_secs
+}
+
+/// Outer cap for a sequential DoH/DoT server probe: at least `2×timeout + 3 s`,
+/// scaling upward with the domain list so healthy servers probing a longer list
+/// are not truncated mid-list while silent servers stay bounded.
+fn encrypted_probe_cap(timeout_dur: Duration, domains: usize) -> Duration {
+    let t = timeout_dur.as_secs_f64();
+    let secs = (t * 2.0 + 3.0).max(t + (domains.max(1) as f64) * 2.0 + 3.0);
+    Duration::from_secs_f64(secs)
+}
+
+/// Parses a UDP server address into a `SocketAddr`, using `SocketAddr::new`
+/// so bare IPv6 literals are handled properly instead of failing an unbracketed
+/// `format!("{ip}:{port}")`.
+fn parse_udp_server_addr(addr: &str, port: u16) -> SocketAddr {
+    let trimmed = addr.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return SocketAddr::new(ip, port);
+    }
+    trimmed
+        .parse::<SocketAddr>()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], port)))
 }
 
 pub fn brand(name: &str) -> String {
@@ -192,12 +216,6 @@ pub fn connect_fail(err: &DnsError) -> FailReason {
 /// later ones for the same key are dropped.
 fn record_fail(report: &mut DnsAvailReport, key: &ProbeKey, reason: FailReason) {
     report.fail_reasons.entry(key.clone()).or_insert(reason);
-}
-
-/// All-None latency map for an aborted server: every domain is present with no
-/// timing recorded.
-fn lat_none(domains: &[String]) -> std::collections::HashMap<String, Option<f64>> {
-    domains.iter().map(|d| (d.clone(), None)).collect()
 }
 
 pub fn is_fake_ip(ip: &IpAddr) -> bool {
@@ -636,9 +654,7 @@ pub async fn check_dns_availability(
             let udp_gate = Arc::new(Semaphore::new(dns_gate));
             let block_tick = block_tick.clone();
             handles.push(tokio::spawn(async move {
-                let server: SocketAddr = format!("{}:{}", addr, port)
-                    .parse()
-                    .unwrap_or(SocketAddr::from(([0, 0, 0, 0], port)));
+                let server = parse_udp_server_addr(&addr, port);
                 // `addr` and `name` are dead after this point, so they move into
                 // the key instead of being cloned a second time per server.
                 let key = ProbeKey { kind: ProbeKind::Udp, addr, name };
@@ -679,6 +695,8 @@ pub async fn check_dns_availability(
                     let cap = Duration::from_secs_f64(
                         timeout_dur.as_secs_f64() * 2.0 * (waves + 2) as f64 + 3.0,
                     );
+                    let mut a_handles = Vec::new();
+                    let mut b_handles = Vec::new();
                     let probe = async {
                         // Phase A: trusted domains, fanned out per server. Phase B
                         // fires as soon as ANY trusted domain answers — liveness is
@@ -686,7 +704,7 @@ pub async fn check_dns_availability(
                         // delays the substitution phase. Late phase-A results are
                         // still collected for the latency table.
                         let (a_tx, mut a_rx) = mpsc::channel::<UdpQueryResult>(allowed.len().max(1));
-                        let _ = spawn_udp_queries(
+                        a_handles = spawn_udp_queries(
                             server,
                             &allowed,
                             timeout_dur,
@@ -696,7 +714,6 @@ pub async fn check_dns_availability(
                         );
 
                         let mut alive = false;
-                        let mut b_handles = Vec::new();
                         for _ in 0..allowed.len() {
                             let Some((d, r)) = a_rx.recv().await else { break };
                             let (l, a) = answer_of(r);
@@ -719,7 +736,7 @@ pub async fn check_dns_availability(
                                 );
                             }
                         }
-                        for h in b_handles {
+                        for h in &mut b_handles {
                             if let Ok(Some((d, r))) = h.await {
                                 let (l, a) = answer_of(r);
                                 if let Some(ans) = a {
@@ -729,7 +746,14 @@ pub async fn check_dns_availability(
                             }
                         }
                     };
-                    let _ = tokio::time::timeout(cap, probe).await;
+                    if tokio::time::timeout(cap, probe).await.is_err() {
+                        for h in &a_handles {
+                            h.abort();
+                        }
+                        for h in &b_handles {
+                            h.abort();
+                        }
+                    }
                 }
 
                 // The server's own probes are done here (and its gate slot is
@@ -753,29 +777,25 @@ pub async fn check_dns_availability(
             let (addr, name, _port) = (addr.clone(), name.clone(), *port);
             let forbidden = Arc::clone(&forbidden);
             let gate = Arc::clone(&probe_gate);
-            // Per-server query gate: queries are sequential on this server's
-            // single connection, so bounding them per server (instead of
-            // globally) keeps one server's retries from stalling the others.
-            // Its width is the run-wide concurrency, like every other gate here.
-            let doh_sem = Arc::new(Semaphore::new(dns_gate));
             let block_tick = block_tick.clone();
             handles.push(tokio::spawn(async move {
                 let _g = crate::probe::permit(&gate).await;
                 // `name` is dead after this point, so it moves into the key;
                 // `addr` is still needed for the connection below.
                 let key = ProbeKey { kind: ProbeKind::DohWire, addr: addr.clone(), name };
-                // Outer cap: twice the query window plus 3 s of slack.
-                let cap = Duration::from_secs_f64(timeout_dur.as_secs_f64() * 2.0 + 3.0);
+                let cap = encrypted_probe_cap(timeout_dur, forbidden.len());
                 let cap_secs = cap.as_secs_f64();
+                let min_window = timeout_dur.min(Duration::from_millis(500));
+                let mut lat = HashMap::new();
+                let mut answers = Vec::new();
+                let mut first_fail: Option<FailReason> = None;
                 let probe = async {
-                    // The cap is only a backstop: reaching it cancels the probe
-                    // and discards everything it already answered, so the loop
-                    // below stops starting work that no longer fits the budget.
                     let started = Instant::now();
                     let mut session = match DohSession::connect(&addr, timeout_dur).await {
                         Ok(s) => s,
                         Err(e) => {
-                            return (HashMap::new(), Vec::new(), Some(connect_fail(&e)));
+                            first_fail = Some(connect_fail(&e));
+                            return;
                         }
                     };
                     // Warmup is non-critical for DoH (it only warms up the HTTP/2
@@ -787,9 +807,6 @@ pub async fn check_dns_availability(
                     let warmup_window = if session.is_h2() { timeout_dur.min(DOH_WARMUP) } else { timeout_dur };
                     let _ = session.query(&warmup, warmup_window).await;
 
-                    let mut lat = HashMap::new();
-                    let mut answers = Vec::new();
-                    let mut first_fail: Option<FailReason> = None;
                     // Once the transport is gone, no further request can be
                     // answered: hyper tears down an HTTP/1.1 connection whose
                     // response future was dropped, and reports it through
@@ -801,23 +818,30 @@ pub async fn check_dns_availability(
                             lat.insert(d.clone(), None);
                             continue;
                         }
-                        // A query whose window cannot fit would be cancelled with
-                        // the answers collected so far; keep them instead.
-                        if !fits_in_budget(started.elapsed(), timeout_dur, cap_secs) {
+                        let elapsed = started.elapsed();
+                        // Clamp each query to the remaining budget instead of
+                        // requiring a full `timeout_dur` so healthy servers
+                        // keep finishing the list while budget remains.
+                        if !fits_in_budget(elapsed, min_window, cap_secs) {
                             lat.insert(d.clone(), None);
                             continue;
                         }
-                        let _p = crate::probe::permit(&doh_sem).await;
+                        let query_window = timeout_dur.min(cap.saturating_sub(elapsed));
                         // One retry after a jittered 0.3–1.0 s pause, unless the
-                        // connection is closed or the window no longer fits.
-                        let mut res = session.query(d, timeout_dur).await;
-                        if res.is_err()
-                            && !session.is_closed()
-                            && fits_in_budget(started.elapsed(), timeout_dur, cap_secs)
-                        {
-                            let jitter = (rand::random::<u8>() as f64) / 255.0 * 0.7;
-                            tokio::time::sleep(Duration::from_secs_f64(0.3 + jitter)).await;
-                            res = session.query(d, timeout_dur).await;
+                        // connection is closed or not enough budget remains.
+                        let mut res = session.query(d, query_window).await;
+                        if res.is_err() && !session.is_closed() {
+                            let jitter = Duration::from_secs_f64(
+                                0.3 + (rand::random::<u8>() as f64) / 255.0 * 0.7,
+                            );
+                            if fits_in_budget(started.elapsed() + jitter, min_window, cap_secs) {
+                                tokio::time::sleep(jitter).await;
+                                let retry_window =
+                                    timeout_dur.min(cap.saturating_sub(started.elapsed()));
+                                if !retry_window.is_zero() {
+                                    res = session.query(d, retry_window).await;
+                                }
+                            }
                         }
                         // First connection-class error wins; later ones do not
                         // overwrite it.
@@ -834,16 +858,17 @@ pub async fn check_dns_availability(
                         lat.insert(d.clone(), l);
                         dead = session.is_closed();
                     }
-                    (lat, answers, first_fail)
                 };
-                let out = match tokio::time::timeout(cap, probe).await {
-                    Ok((lat, answers, fail)) => (key, lat, answers, fail),
-                    Err(_) => (key, lat_none(&forbidden), Vec::new(), Some(FailReason::timeout())),
-                };
+                if tokio::time::timeout(cap, probe).await.is_err() {
+                    for d in forbidden.iter() {
+                        lat.entry(d.clone()).or_insert(None);
+                    }
+                    first_fail.get_or_insert_with(FailReason::timeout);
+                }
                 if let Some(t) = &block_tick {
                     t(ProgressBlock::Doh);
                 }
-                out
+                (key, lat, answers, first_fail)
             }));
         }
         handles
@@ -862,12 +887,15 @@ pub async fn check_dns_availability(
                 // `name` is dead after this point, so it moves into the key;
                 // `addr` is still needed for the endpoint split below.
                 let key = ProbeKey { kind: ProbeKind::Dot, addr: addr.clone(), name };
-                // Outer cap: twice the query window plus 3 s of slack.
-                let cap = Duration::from_secs_f64(timeout_dur.as_secs_f64() * 2.0 + 3.0);
+                let cap = encrypted_probe_cap(timeout_dur, forbidden.len());
                 let cap_secs = cap.as_secs_f64();
+                let min_window = timeout_dur.min(Duration::from_millis(500));
+                let mut lat = HashMap::new();
+                let mut answers = Vec::new();
+                let mut first_fail: Option<FailReason> = None;
                 let probe = async {
-                    // Same backstop as the DoH probe: stop before the cap so the
-                    // answers already collected survive.
+                    // Same backstop as the DoH probe: borrow `lat`/`answers` so
+                    // answers already collected survive if the cap is reached.
                     let started = Instant::now();
                     let (host, mut ep_port) = crate::dns::dot::split_dot_endpoint(&addr);
                     if port != 853 {
@@ -876,7 +904,8 @@ pub async fn check_dns_availability(
                     let mut session = match DotSession::connect(&host, ep_port, timeout_dur).await {
                         Ok(s) => s,
                         Err(e) => {
-                            return (HashMap::new(), Vec::new(), Some(connect_fail(&e)));
+                            first_fail = Some(connect_fail(&e));
+                            return;
                         }
                     };
                     // Warmup is fatal — its error aborts the whole server with
@@ -884,43 +913,61 @@ pub async fn check_dns_availability(
                     // shortening it would turn a slow server into a dead one.
                     let warmup = forbidden.first().cloned().unwrap_or_else(|| "google.com".to_string());
                     if let Err(e) = session.query(&warmup).await {
-                        return (HashMap::new(), Vec::new(), Some(connect_fail(&e)));
+                        first_fail = Some(connect_fail(&e));
+                        return;
                     }
 
-                    let mut lat = HashMap::new();
-                    let mut answers = Vec::new();
-                    // Per-query errors stay silent and only leave that domain
-                    // unanswered, but a stream-level I/O error is terminal: the
-                    // peer is gone, so the remaining domains can only fail.
+                    // A stream-level I/O error is terminal: the peer is gone,
+                    // so the remaining domains can only fail.
                     let mut dead = false;
                     for d in forbidden.iter() {
                         if dead {
                             lat.insert(d.clone(), None);
                             continue;
                         }
-                        if !fits_in_budget(started.elapsed(), timeout_dur, cap_secs) {
+                        let elapsed = started.elapsed();
+                        if !fits_in_budget(elapsed, min_window, cap_secs) {
                             lat.insert(d.clone(), None);
                             continue;
                         }
-                        let res = session.query(d).await;
-                        dead = matches!(&res, Err(DnsError::Io(_)));
+                        let remaining = cap.saturating_sub(elapsed);
+                        let res = match tokio::time::timeout(remaining, session.query(d)).await {
+                            Ok(r) => r,
+                            Err(_) => {
+                                // Remaining budget expired mid-query; the TLS stream
+                                // may hold an unread reply, so do not reuse it.
+                                dead = true;
+                                Err(DnsError::Timeout)
+                            }
+                        };
+                        if matches!(&res, Err(DnsError::Io(_))) {
+                            dead = true;
+                        }
+                        // First connection-class error wins; later ones do not
+                        // overwrite it (matching DoH).
+                        if first_fail.is_none()
+                            && let Err(e) = &res
+                            && matches!(e, DnsError::Timeout | DnsError::Io(_) | DnsError::ConnectFault { .. })
+                        {
+                            first_fail = Some(connect_fail(e));
+                        }
                         let (l, a) = answer_of(res);
                         if let Some(ans) = a {
                             answers.push(((key.clone(), d.clone()), ans));
                         }
                         lat.insert(d.clone(), l);
                     }
-                    let none: Option<FailReason> = None;
-                    (lat, answers, none)
                 };
-                let out = match tokio::time::timeout(cap, probe).await {
-                    Ok((lat, answers, fail)) => (key, lat, answers, fail),
-                    Err(_) => (key, lat_none(&forbidden), Vec::new(), Some(FailReason::timeout())),
-                };
+                if tokio::time::timeout(cap, probe).await.is_err() {
+                    for d in forbidden.iter() {
+                        lat.entry(d.clone()).or_insert(None);
+                    }
+                    first_fail.get_or_insert_with(FailReason::timeout);
+                }
                 if let Some(t) = &block_tick {
                     t(ProgressBlock::Dot);
                 }
-                out
+                (key, lat, answers, first_fail)
             }));
         }
         handles
@@ -1088,24 +1135,16 @@ fn udp_ips(report: &DnsAvailReport, addr: &str, name: &str, domain: &str) -> Has
 /// (judged, substituted) per UDP server. Public entry point for renderers:
 /// rebuilds the truth map on every call.
 pub fn subst_counts(report: &DnsAvailReport, addr: &str, name: &str) -> (usize, usize) {
-    subst_counts_with(report, &truth_ips(report), addr, name)
-}
-
-/// Same, against an already-built truth map, so the stats pass can compute
-/// the truth once instead of once per server.
-fn subst_counts_with(
-    report: &DnsAvailReport,
-    truth: &HashMap<String, HashSet<IpAddr>>,
-    addr: &str,
-    name: &str,
-) -> (usize, usize) {
     if !udp_alive(report, addr, name) {
         return (0, 0);
     }
+    let truth = truth_ips(report);
+    let key = ProbeKey { kind: ProbeKind::Udp, addr: addr.to_string(), name: name.to_string() };
     let mut judged = 0;
     let mut sub = 0;
     for d in &report.forbidden {
-        match verdict_of(report, truth, addr, name, d) {
+        let ans = report.udp_answers.get(&(key.clone(), d.clone()));
+        match verdict_of_answer(truth.get(d), ans) {
             Some(verdict) => {
                 judged += 1;
                 if verdict.substituted() {
@@ -1144,21 +1183,14 @@ impl Verdict {
     }
 }
 
-/// The verdict for one (server, forbidden domain) pair, `None` when the
-/// network measured no truth for that domain.
-fn verdict_of(
-    report: &DnsAvailReport,
-    truth: &HashMap<String, HashSet<IpAddr>>,
-    addr: &str,
-    name: &str,
-    domain: &str,
-) -> Option<Verdict> {
-    let t = match truth.get(domain) {
+/// The verdict for one UDP answer against the measured truth set for that
+/// domain, `None` when the network measured no truth for that domain.
+fn verdict_of_answer(truth: Option<&HashSet<IpAddr>>, ans: Option<&DnsAnswer>) -> Option<Verdict> {
+    let t = match truth {
         Some(t) if !t.is_empty() => t,
         _ => return None,
     };
-    let key = ProbeKey { kind: ProbeKind::Udp, addr: addr.to_string(), name: name.to_string() };
-    Some(match report.udp_answers.get(&(key, domain.to_string())) {
+    Some(match ans {
         // `NOERROR` with no address: the name exists but its answer was taken
         // away, which is what a DNS filter does instead of denying it.
         Some(DnsAnswer::Ips(ips)) if ips.is_empty() => Verdict::Empty,
@@ -1193,64 +1225,42 @@ pub fn fakeip_sub(report: &DnsAvailReport, addr: &str, name: &str) -> usize {
     n
 }
 
-/// Whether any domain of this endpoint carries a measured latency. The one
-/// question `doh_ok`/`dot_ok` and the `NO CA BUNDLE` skip below both ask; a
-/// second spelling of it would let the count and the denominator disagree.
-fn answered(report: &DnsAvailReport, kind: ProbeKind, addr: &str, name: &str) -> bool {
-    let key = ProbeKey { kind, addr: addr.to_string(), name: name.to_string() };
-    report.raw.get(&key).is_some_and(|dm| dm.values().any(|v| v.is_some()))
-}
-
-/// Whether an endpoint carries no measurement because the certificate chain it
-/// presented did not reach a bundled root (`NO CA BUNDLE`).
+/// Counts `(ok, unmeasured_no_ca)` for one encrypted transport in a single pass.
 ///
-/// The detector ships Mozilla's roots and never reads the OS store, so this
-/// failure says the chain stopped at *this machine's* trust boundary — an
-/// antivirus web-shield or a proxy signing in the middle — and not that the
-/// resolver is unreachable. Counting it as unavailable would report a local
-/// trust mismatch as the network's verdict, which is what `doh_total` and
-/// `dot_total` must not do: they hold the endpoints that were measured, and the
-/// skipped ones are counted in `DnsAvailStats::no_ca_bundle`.
-///
-/// An endpoint that answered even one domain *was* measured and stays in the
-/// denominator; only one that answered nothing and failed with this
-/// classification is left out — the same shape the QUIC column uses for a
-/// capability miss.
-fn unmeasured_no_ca(report: &DnsAvailReport, kind: ProbeKind, addr: &str, name: &str) -> bool {
-    let key = ProbeKey { kind, addr: addr.to_string(), name: name.to_string() };
-    !answered(report, kind, addr, name)
-        && report
+/// An endpoint whose certificate chain did not reach a bundled root
+/// (`NO CA BUNDLE`) and answered nothing is left out of its transport's
+/// denominator and counted in `no_ca_bundle` instead, so a local trust mismatch
+/// is never reported as resolver unavailability.
+fn count_encrypted(
+    report: &DnsAvailReport,
+    kind: ProbeKind,
+    servers: &[(String, String, u16)],
+) -> (usize, usize) {
+    let mut ok = 0;
+    let mut no_ca = 0;
+    for (addr, name, _) in servers {
+        let key = ProbeKey { kind, addr: addr.clone(), name: name.clone() };
+        let has_answer = report
+            .raw
+            .get(&key)
+            .is_some_and(|dm| dm.values().any(|v| v.is_some()));
+        if has_answer {
+            ok += 1;
+        } else if report
             .fail_reasons
             .get(&key)
             .is_some_and(|reason| reason.status == DpiStatus::NoCa)
+        {
+            no_ca += 1;
+        }
+    }
+    (ok, no_ca)
 }
 
 fn compute_stats(report: &DnsAvailReport, cfg: &AppConfig) -> DnsAvailStats {
-    let doh_ok = report
-        .doh_servers
-        .iter()
-        .filter(|(a, n, _)| answered(report, ProbeKind::DohWire, a, n))
-        .count();
+    let (doh_ok, doh_no_ca) = count_encrypted(report, ProbeKind::DohWire, &report.doh_servers);
     let udp_ok = report.udp_servers.iter().filter(|(a, n, _)| udp_alive(report, a, n)).count();
-    let dot_ok = report
-        .dot_servers
-        .iter()
-        .filter(|(a, n, _)| answered(report, ProbeKind::Dot, a, n))
-        .count();
-    // The endpoints whose chain did not reach a bundled root are out of their
-    // transport's denominator: they were never measured, so counting them as
-    // unavailable would read this machine's trust store as the network. The
-    // count keeps them visible beside the ratios.
-    let doh_no_ca = report
-        .doh_servers
-        .iter()
-        .filter(|(a, n, _)| unmeasured_no_ca(report, ProbeKind::DohWire, a, n))
-        .count();
-    let dot_no_ca = report
-        .dot_servers
-        .iter()
-        .filter(|(a, n, _)| unmeasured_no_ca(report, ProbeKind::Dot, a, n))
-        .count();
+    let (dot_ok, dot_no_ca) = count_encrypted(report, ProbeKind::Dot, &report.dot_servers);
 
     // Hijacked brands: egress /24 shared by ≥2 brands, unknown org, non-domestic
     let mut net_brands: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1267,7 +1277,7 @@ fn compute_stats(report: &DnsAvailReport, cfg: &AppConfig) -> DnsAvailStats {
     }
     let is_hijacked = |ip: &IpAddr| net_brands.get(&net24(ip)).map(|s| s.len() >= 2).unwrap_or(false);
 
-    // Built once and walked three times below: the map is derived from
+    // Built once and walked below: the map is derived from
     // `report.udp_servers`, which cannot change inside this function.
     let by_name = udp_by_name(report);
 
@@ -1296,8 +1306,9 @@ fn compute_stats(report: &DnsAvailReport, cfg: &AppConfig) -> DnsAvailStats {
 
     let resolvers_total = by_name.keys().map(|n| brand(n)).collect::<HashSet<_>>().len();
 
-    // One walk over the live UDP servers fills the substitution, fake-IP and
-    // stub-IP tallies; the truth map is built once instead of per server.
+    // One pass over each live UDP server's forbidden domains fills the
+    // substitution, fake-IP and distinct-server stub-IP tallies; the truth map
+    // is built once instead of per server.
     let truth = truth_ips(report);
     let mut subst_sub = 0;
     let mut subst_total = 0;
@@ -1309,34 +1320,38 @@ fn compute_stats(report: &DnsAvailReport, cfg: &AppConfig) -> DnsAvailStats {
             if !udp_alive(report, a, name) {
                 continue;
             }
-            let (judged, sub) = subst_counts_with(report, &truth, a, name);
-            if judged == 0 {
-                continue;
-            }
-            subst_total += 1;
-            if sub > 0 {
-                subst_sub += 1;
-            }
-            if fakeip_sub(report, a, name) > 0 {
-                fakeip_count += 1;
-            }
+            let key = ProbeKey { kind: ProbeKind::Udp, addr: a.clone(), name: name.clone() };
+            let mut judged = 0usize;
+            let mut sub = 0usize;
+            let mut has_fakeip = false;
+            let mut server_stubs: HashSet<IpAddr> = HashSet::new();
             for d in &report.forbidden {
-                let Some(verdict) = verdict_of(report, &truth, a, name, d) else {
+                let ans = report.udp_answers.get(&(key.clone(), d.clone()));
+                if let Some(DnsAnswer::Ips(ips)) = ans
+                    && ips.iter().any(is_fake_ip)
+                {
+                    has_fakeip = true;
+                }
+                let Some(verdict) = verdict_of_answer(truth.get(d), ans) else {
                     continue;
                 };
-                let uips = udp_ips(report, a, name, d);
+                judged += 1;
+                if verdict.substituted() {
+                    sub += 1;
+                }
                 // `-v` carries the comparison itself: a count says a row went
                 // red, only these two sets say what came back instead.
                 tracing::debug!(
-                    "UDP {name} {a} {d}: {uips:?} vs truth {:?}: {verdict:?}",
+                    "UDP {name} {a} {d}: {:?} vs truth {:?}: {verdict:?}",
+                    ans,
                     truth.get(d)
                 );
                 match verdict {
                     Verdict::Matched => {}
                     Verdict::Stub => {
                         kinds.stub += 1;
-                        for ip in uips {
-                            *stub_counts.entry(ip).or_insert(0) += 1;
+                        if let Some(DnsAnswer::Ips(ips)) = ans {
+                            server_stubs.extend(ips.iter().copied());
                         }
                     }
                     Verdict::NxDomain => kinds.nxdomain += 1,
@@ -1344,15 +1359,29 @@ fn compute_stats(report: &DnsAvailReport, cfg: &AppConfig) -> DnsAvailStats {
                     Verdict::Timeout => kinds.timeout += 1,
                 }
             }
+            if judged == 0 {
+                continue;
+            }
+            subst_total += 1;
+            if sub > 0 {
+                subst_sub += 1;
+            }
+            if has_fakeip {
+                fakeip_count += 1;
+            }
+            for ip in server_stubs {
+                *stub_counts.entry(ip).or_insert(0) += 1;
+            }
         }
     }
-    // Stub IPs are addresses that at least `dns_stub_threshold` resolvers hand
-    // out in place of the truth; only the most frequent one is reported.
+    // Stub IPs are addresses that at least `dns_stub_threshold` distinct
+    // resolvers hand out in place of the truth; only the most frequent one is
+    // reported.
     let stub_min = cfg.dns_stub_threshold.max(1) as usize;
     let top_stub = stub_counts
         .into_iter()
         .filter(|(_, c)| *c >= stub_min)
-        .max_by_key(|(_, c)| *c)
+        .max_by(|(ip_a, c_a), (ip_b, c_b)| c_a.cmp(c_b).then_with(|| ip_b.cmp(ip_a)))
         .map(|(ip, _)| ip.to_string());
 
     DnsAvailStats {
@@ -1854,5 +1883,108 @@ mod tests {
         );
         assert_eq!((stats.dot_ok, stats.dot_total), (1, 1), "the same for DoT");
         assert_eq!(stats.no_ca_bundle, 2, "the skipped endpoints are counted, not dropped");
+    }
+
+    /// Bare IPv6 UDP servers previously failed `format!("{addr}:{port}").parse()`
+    /// and silently fell back to `0.0.0.0:port`.
+    #[test]
+    fn parse_udp_server_addr_accepts_ipv6_literals() {
+        assert_eq!(
+            parse_udp_server_addr("2001:db8::53", 53),
+            "[2001:db8::53]:53".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_udp_server_addr("[2001:db8::53]", 5353),
+            "[2001:db8::53]:5353".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_udp_server_addr("192.0.2.53", 53),
+            "192.0.2.53:53".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_udp_server_addr("not-an-ip", 53),
+            SocketAddr::from(([0, 0, 0, 0], 53))
+        );
+    }
+
+    /// `top_stub` counts distinct resolvers returning a stub IP, not total
+    /// domain hits on a single server. Regression: one server returning the
+    /// same stub IP across 3 domains satisfied `dns_stub_threshold = 2` on its
+    /// own.
+    #[test]
+    fn stub_counts_counts_distinct_servers_not_domain_hits() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let truth_ip = ip("203.0.113.7");
+        let stub_ip = ip("198.51.100.9");
+        let domains = vec![
+            "a.example".to_string(),
+            "b.example".to_string(),
+            "c.example".to_string(),
+        ];
+        let s1 = ProbeKey {
+            kind: ProbeKind::Udp,
+            addr: "192.0.2.1".to_string(),
+            name: "One".to_string(),
+        };
+        let mut report = DnsAvailReport {
+            allowed: vec!["ok.example".to_string()],
+            forbidden: domains.clone(),
+            udp_servers: vec![("192.0.2.1".to_string(), "One".to_string(), 53)],
+            ..DnsAvailReport::default()
+        };
+        report
+            .raw
+            .insert(s1.clone(), HashMap::from([("ok.example".to_string(), Some(1.0))]));
+        for d in &domains {
+            report.doh_answers.insert(
+                (
+                    ProbeKey {
+                        kind: ProbeKind::DohWire,
+                        addr: "https://doh.example/dns-query".to_string(),
+                        name: "DoH".to_string(),
+                    },
+                    d.clone(),
+                ),
+                DnsAnswer::Ips(vec![truth_ip]),
+            );
+            report
+                .udp_answers
+                .insert((s1.clone(), d.clone()), DnsAnswer::Ips(vec![stub_ip]));
+        }
+
+        let cfg = AppConfig { dns_stub_threshold: 2, ..AppConfig::default() };
+        let stats_one = compute_stats(&report, &cfg);
+        assert_eq!(stats_one.subst_kinds.stub, 3, "per-query stub count stays 3");
+        assert_eq!(
+            stats_one.top_stub, None,
+            "one server returning the same stub for 3 domains must not meet threshold 2"
+        );
+
+        // Once a second distinct server also returns the stub IP, it qualifies.
+        let s2 = ProbeKey {
+            kind: ProbeKind::Udp,
+            addr: "192.0.2.2".to_string(),
+            name: "Two".to_string(),
+        };
+        report
+            .udp_servers
+            .push(("192.0.2.2".to_string(), "Two".to_string(), 53));
+        report
+            .raw
+            .insert(s2.clone(), HashMap::from([("ok.example".to_string(), Some(1.0))]));
+        report
+            .udp_answers
+            .insert((s2, "a.example".to_string()), DnsAnswer::Ips(vec![stub_ip]));
+        let stats_two = compute_stats(&report, &cfg);
+        assert_eq!(stats_two.top_stub.as_deref(), Some("198.51.100.9"));
+    }
+
+    /// A longer forbidden-domain list scales the encrypted probe cap upward so
+    /// healthy servers are not cut off mid-list.
+    #[test]
+    fn encrypted_probe_cap_scales_with_domain_list() {
+        let t = Duration::from_secs(10);
+        assert_eq!(encrypted_probe_cap(t, 5), Duration::from_secs(23));
+        assert!(encrypted_probe_cap(t, 15) > Duration::from_secs(23));
     }
 }

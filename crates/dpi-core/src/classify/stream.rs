@@ -65,29 +65,35 @@ impl DpiProbeTracker {
 pub struct DpiProbeStream<S> {
     inner: S,
     pub tracker: DpiProbeTracker,
+    /// True once the first read after `TlsClientHelloSent` begins with a TLS
+    /// Alert record (`0x15`), so subsequent fragments of that alert do not
+    /// advance the stage to `TlsHandshakeDone`.
+    saw_alert_after_hello: bool,
 }
 
 impl<S> DpiProbeStream<S> {
     pub fn new(inner: S, tracker: DpiProbeTracker) -> Self {
-        Self { inner, tracker }
+        Self { inner, tracker, saw_alert_after_hello: false }
     }
 
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for DpiProbeStream<S> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
         let before_len = buf.filled().len();
-        let poll_res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let poll_res = Pin::new(&mut this.inner).poll_read(cx, buf);
 
         if let Poll::Ready(res) = &poll_res {
-            let mut state = self.tracker.state.lock();
+            let mut state = this.tracker.state.lock();
             match res {
                 Ok(()) => {
-                    let n = buf.filled().len() - before_len;
+                    let new_bytes = &buf.filled()[before_len..];
+                    let n = new_bytes.len();
                     state.bytes_recv += n;
 
                     if n == 0 && state.bytes_sent > 0 && state.bytes_recv == 0 {
@@ -97,8 +103,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for DpiProbeStream<S> {
                             state.last_error_msg = Some(Detail::StreamEofHello);
                         }
                     } else if n > 0 && state.stage == ConnectionStage::TlsClientHelloSent {
-                        // Received ServerHello
-                        state.stage = ConnectionStage::TlsHandshakeDone;
+                        if new_bytes[0] == 0x15 {
+                            // Immediate TLS Alert record (content type 0x15)
+                            // after ClientHello is a rejection, not a completed
+                            // handshake.
+                            this.saw_alert_after_hello = true;
+                        } else if !this.saw_alert_after_hello {
+                            // Received ServerHello
+                            state.stage = ConnectionStage::TlsHandshakeDone;
+                        }
                     }
                 }
                 Err(err) => {
@@ -122,23 +135,27 @@ impl<S: AsyncRead + Unpin> AsyncRead for DpiProbeStream<S> {
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for DpiProbeStream<S> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let poll_res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        let this = self.get_mut();
+        let poll_res = Pin::new(&mut this.inner).poll_write(cx, buf);
 
         if let Poll::Ready(Ok(n)) = poll_res {
-            let mut state = self.tracker.state.lock();
+            let mut state = this.tracker.state.lock();
             state.bytes_sent += n;
 
-            // Detect TLS ClientHello payload (starts with 0x16 0x03)
-            if (state.stage == ConnectionStage::TcpConnected || state.stage == ConnectionStage::Init)
+            // Detect TLS ClientHello payload (starts with 0x16 0x03) only once
+            // at least one byte was actually written to the socket.
+            if n > 0
+                && (state.stage == ConnectionStage::TcpConnected || state.stage == ConnectionStage::Init)
                 && buf.len() >= 3
                 && buf[0] == 0x16
                 && buf[1] == 0x03
             {
                 state.stage = ConnectionStage::TlsClientHelloSent;
+                this.saw_alert_after_hello = false;
             }
         }
 
@@ -329,5 +346,113 @@ mod tests {
         assert_eq!(metrics.status, DpiStatus::Ok);
         assert_eq!(metrics.stage, ConnectionStage::TlsHandshakeDone);
         assert_eq!(metrics.bytes_recv, 64);
+    }
+
+    /// A TLS Alert record (`0x15`) returned immediately after the ClientHello
+    /// (e.g. fatal `handshake_failure` / `unrecognized_name`) is a rejection,
+    /// not a completed handshake — even when split across multiple reads.
+    ///
+    /// Fails on: advancing `TlsClientHelloSent -> TlsHandshakeDone` on any
+    /// `n > 0` read, which made an immediate alert report `TlsHandshakeDone`
+    /// and `DpiStatus::Ok` in `get_metrics`.
+    #[test]
+    fn a_tls_alert_after_client_hello_does_not_complete_the_handshake() {
+        struct ChunkStream {
+            chunks: std::collections::VecDeque<Vec<u8>>,
+        }
+
+        impl AsyncRead for ChunkStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if let Some(chunk) = self.chunks.pop_front() {
+                    buf.put_slice(&chunk);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut cx = cx();
+        let mut buf = [0u8; 64];
+
+        // Single-read fatal handshake_failure alert (0x15 0x03 0x03 0x00 0x02 0x02 0x28).
+        let tracker = DpiProbeTracker::new();
+        {
+            let mut state = tracker.state.lock();
+            state.stage = ConnectionStage::TlsClientHelloSent;
+            state.bytes_sent = 517;
+        }
+        let mut stream = DpiProbeStream::new(
+            ChunkStream {
+                chunks: std::collections::VecDeque::from([vec![0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]]),
+            },
+            tracker,
+        );
+        let mut read = ReadBuf::new(&mut buf);
+        assert!(matches!(Pin::new(&mut stream).poll_read(&mut cx, &mut read), Poll::Ready(Ok(()))));
+        assert_eq!(stream.tracker.state.lock().stage, ConnectionStage::TlsClientHelloSent);
+        assert_eq!(stream.tracker.state.lock().bytes_recv, 7);
+        assert_ne!(stream.tracker.get_metrics(5).status, DpiStatus::Ok);
+
+        // Split-read alert: first byte 0x15, then remaining 6 bytes.
+        let tracker = DpiProbeTracker::new();
+        {
+            let mut state = tracker.state.lock();
+            state.stage = ConnectionStage::TlsClientHelloSent;
+            state.bytes_sent = 517;
+        }
+        let mut split = DpiProbeStream::new(
+            ChunkStream {
+                chunks: std::collections::VecDeque::from([
+                    vec![0x15],
+                    vec![0x03, 0x03, 0x00, 0x02, 0x02, 0x28],
+                ]),
+            },
+            tracker,
+        );
+        let mut read1 = ReadBuf::new(&mut buf);
+        assert!(matches!(Pin::new(&mut split).poll_read(&mut cx, &mut read1), Poll::Ready(Ok(()))));
+        let mut read2 = ReadBuf::new(&mut buf);
+        assert!(matches!(Pin::new(&mut split).poll_read(&mut cx, &mut read2), Poll::Ready(Ok(()))));
+        assert_eq!(split.tracker.state.lock().stage, ConnectionStage::TlsClientHelloSent);
+        assert_eq!(split.tracker.state.lock().bytes_recv, 7);
+    }
+
+    /// A `poll_write` returning `Ok(0)` wrote nothing to the wire and must not
+    /// advance the connection stage to `TlsClientHelloSent`.
+    #[test]
+    fn a_zero_byte_write_does_not_advance_to_client_hello_sent() {
+        struct ZeroWriteStream;
+
+        impl AsyncWrite for ZeroWriteStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(0))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let tracker = DpiProbeTracker::new();
+        tracker.set_stage(ConnectionStage::TcpConnected);
+        let mut stream = DpiProbeStream::new(ZeroWriteStream, tracker);
+        let mut cx = cx();
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &[0x16, 0x03, 0x01, 0x00, 0x05, 0x01]),
+            Poll::Ready(Ok(0))
+        ));
+        assert_eq!(stream.tracker.state.lock().stage, ConnectionStage::TcpConnected);
+        assert_eq!(stream.tracker.state.lock().bytes_sent, 0);
     }
 }

@@ -24,11 +24,12 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
+#[cfg(target_os = "android")]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::types::DnsError;
@@ -38,7 +39,8 @@ use crate::classify::ConnectStage;
 /// Last-resort resolvers (IP literals — usable without any resolution).
 const BOOTSTRAP_RESOLVERS: &[&str] = &["8.8.8.8:53", "1.1.1.1:53", "9.9.9.9:53"];
 
-/// OS-configured DNS servers, process-lifetime cache (empty off-Android).
+/// OS-configured DNS servers, process-lifetime cache (Android only).
+#[cfg(target_os = "android")]
 static OS_DNS_CACHE: OnceLock<Vec<IpAddr>> = OnceLock::new();
 
 /// How long a resolved host stays pinned, and how many hosts are kept.
@@ -85,6 +87,7 @@ fn cache_put(host: &str, ips: &[IpAddr], now: Instant) {
 }
 
 /// Parse `getprop` output (`[net.dns1]: [192.168.1.1]`) into server IPs.
+#[cfg(any(target_os = "android", test))]
 fn parse_getprop_dns(output: &str) -> Vec<IpAddr> {
     let mut servers = Vec::new();
     for line in output.lines() {
@@ -117,17 +120,28 @@ fn parse_getprop_dns(output: &str) -> Vec<IpAddr> {
 
 /// OS-configured DNS servers via `getprop net.dns*` (Android only; empty
 /// elsewhere). A hung helper is capped; failures mean "no OS DNS".
+#[cfg(target_os = "android")]
 async fn os_dns_servers() -> Vec<IpAddr> {
     if let Some(cached) = OS_DNS_CACHE.get() {
         return cached.clone();
     }
     let mut servers = Vec::new();
-    let output = timeout(Duration::from_secs(2), Command::new("getprop").output()).await;
+    let output = timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("getprop").output(),
+    )
+    .await;
     if let Ok(Ok(out)) = output {
         servers = parse_getprop_dns(&String::from_utf8_lossy(&out.stdout));
     }
     let _ = OS_DNS_CACHE.set(servers.clone());
     servers
+}
+
+/// OS-configured DNS servers (empty off-Android; never spawns `getprop`).
+#[cfg(not(target_os = "android"))]
+async fn os_dns_servers() -> Vec<IpAddr> {
+    Vec::new()
 }
 
 /// Resolve `host:port` like `tokio::net::lookup_host`, with a self-contained

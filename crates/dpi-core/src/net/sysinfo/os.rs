@@ -4,7 +4,7 @@
 #[cfg(target_os = "windows")]
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(not(target_os = "windows"), test))]
 use std::net::Ipv4Addr;
 #[cfg(target_os = "windows")]
 use std::net::Ipv6Addr;
@@ -363,9 +363,12 @@ pub(super) fn system_dns() -> SystemDnsInfo {
                 if *g == active_guid {
                     continue;
                 }
-                for (ip, _) in read_dns_entries(g) {
-                    if !shown.contains(&ip) {
-                        let name = names.get(g).cloned().unwrap_or_else(|| format!("{{{}}}", &g[..8.min(g.len())]));
+                for (ip, src) in read_dns_entries(g) {
+                    if src == DnsSource::Static && !shown.contains(&ip) {
+                        let name = names
+                            .get(g)
+                            .cloned()
+                            .unwrap_or_else(|| format!("{{{}}}", g.chars().take(8).collect::<String>()));
                         info.other_static.push((ip.clone(), name));
                         shown.insert(ip);
                     }
@@ -387,6 +390,60 @@ pub(super) fn system_dns() -> SystemDnsInfo {
     }
     info.nameservers = flat_nameservers(&info);
     info
+}
+
+/// One parsed entry from Linux `/proc/net/route`.
+///
+/// Columns: `Iface Destination Gateway Flags RefCnt Use Metric Mask …`.
+/// `Destination`, `Gateway` and `Mask` are 32-bit little-endian hex in
+/// `/proc/net/route` (e.g. `004DA8C0` is `192.168.77.0`); `Flags` is hex;
+/// `Metric` is decimal. Shared with [`super::intercept`] so both readers parse
+/// the same table the same way.
+pub(super) struct ProcRouteV4<'a> {
+    pub(super) iface: &'a str,
+    /// Network address in host-endian IPv4 bit order (`u32::from_be_bytes(octets)`).
+    pub(super) destination: u32,
+    /// Next-hop gateway address in the same bit order.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pub(super) gateway: u32,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pub(super) flags: u32,
+    pub(super) metric: u32,
+    /// Subnet mask in the same bit order.
+    pub(super) mask: u32,
+}
+
+/// Parses every valid row of a Linux `/proc/net/route` table (skipping the
+/// header line).
+pub(super) fn parse_proc_routes_v4(table: &str) -> impl Iterator<Item = ProcRouteV4<'_>> {
+    table.lines().skip(1).filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let iface = fields.next()?;
+        let destination = le_hex_u32(fields.next()?)?;
+        let gateway = le_hex_u32(fields.next()?)?;
+        let flags = u32::from_str_radix(fields.next()?, 16).ok()?;
+        let _refcnt = fields.next()?;
+        let _use = fields.next()?;
+        let metric = fields.next()?.parse::<u32>().unwrap_or(u32::MAX);
+        let mask = le_hex_u32(fields.next()?)?;
+        Some(ProcRouteV4 { iface, destination, gateway, flags, metric, mask })
+    })
+}
+
+/// A 32-bit IPv4 address written little-endian in hex, as `/proc/net/route` prints it.
+fn le_hex_u32(text: &str) -> Option<u32> {
+    u32::from_str_radix(text, 16).ok().map(u32::swap_bytes)
+}
+
+/// Default IPv4 gateway from `/proc/net/route`: requires a `/0` route with
+/// `RTF_GATEWAY` (`0x2`) set and picks the lowest metric.
+#[cfg(any(not(target_os = "windows"), test))]
+fn default_gateway_v4(table: &str) -> Option<Ipv4Addr> {
+    const RTF_GATEWAY: u32 = 0x0002;
+    parse_proc_routes_v4(table)
+        .filter(|r| r.destination == 0 && r.mask == 0 && (r.flags & RTF_GATEWAY) != 0)
+        .min_by_key(|r| r.metric)
+        .map(|r| Ipv4Addr::from(r.gateway))
 }
 
 /// POSIX: `/etc/resolv.conf` nameservers, `/proc/net/route` gateway, WSL
@@ -416,20 +473,31 @@ pub(super) fn system_dns() -> SystemDnsInfo {
             }
         }
     }
-    if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
-        for line in content.lines().skip(1) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 && parts[1] == "00000000"
-                && let Ok(hex) = u32::from_str_radix(parts[2], 16)
-            {
-                info.gateway = Some(IpAddr::V4(Ipv4Addr::from(hex.to_be())));
-                break;
-            }
-        }
+    if let Ok(content) = std::fs::read_to_string("/proc/net/route")
+        && let Some(gw) = default_gateway_v4(&content)
+    {
+        info.gateway = Some(IpAddr::V4(gw));
     }
     info.fallback = true;
     info.nameservers = flat_nameservers(&info);
     info
+}
+
+/// Maps a Windows `USERPROFILE` path (`C:\Users\name`) to its WSL `/mnt/<drive>/.../.wslconfig`
+/// path without panicking on non-ASCII prefixes.
+#[cfg(any(not(target_os = "windows"), test))]
+fn wslconfig_path_from_userprofile(home: &str) -> Option<String> {
+    let mut chars = home.chars();
+    let drive = chars.next()?;
+    if !drive.is_ascii_alphabetic() || chars.next() != Some(':') {
+        return None;
+    }
+    let rest = chars.as_str().replace('\\', "/");
+    let rest = rest.trim_start_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    Some(format!("/mnt/{}/{}/.wslconfig", drive.to_ascii_lowercase(), rest))
 }
 
 /// `[wsl2]` networkingMode from the Windows-side `.wslconfig` ("nat" by default),
@@ -438,14 +506,10 @@ pub(super) fn system_dns() -> SystemDnsInfo {
 fn wsl_net_mode() -> String {
     let mut cfg = String::new();
     if let Ok(home) = std::env::var("USERPROFILE")
-        && home.len() >= 3 && home.as_bytes()[1] == b':'
+        && let Some(candidate) = wslconfig_path_from_userprofile(&home)
+        && std::path::Path::new(&candidate).exists()
     {
-        let drive = home[..1].to_lowercase();
-        let rest = home[2..].replace('\\', "/");
-        cfg = format!("/mnt/{}/{}/.wslconfig", drive, rest);
-        if !std::path::Path::new(&cfg).exists() {
-            cfg.clear();
-        }
+        cfg = candidate;
     }
     if cfg.is_empty()
         && let Ok(dir) = std::fs::read_dir("/mnt/c/Users")
@@ -493,13 +557,44 @@ fn wsl_net_mode() -> String {
     }
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn test_split_list() {
         assert_eq!(split_list("1.1.1.1, 8.8.8.8  9.9.9.9"), vec!["1.1.1.1", "8.8.8.8", "9.9.9.9"]);
         assert!(split_list("").is_empty());
+    }
+
+    /// Default gateway selection must ignore point-to-point routes lacking
+    /// `RTF_GATEWAY` (`0x2`) and pick the gateway route with the lowest metric
+    /// instead of taking the first `00000000` line.
+    #[test]
+    fn default_gateway_requires_rtf_gateway_and_lowest_metric() {
+        let table = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                     ppp0\t00000000\t00000000\t0001\t0\t0\t10\t00000000\t0\t0\t0\n\
+                     eth0\t00000000\t010200C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+                     wlan0\t00000000\t020200C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        // 010200C0 = 192.0.2.1 (metric 600), 020200C0 = 192.0.2.2 (metric 100).
+        assert_eq!(default_gateway_v4(table), Some(Ipv4Addr::new(192, 0, 2, 2)));
+
+        let p2p_only = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                        ppp0\t00000000\t00000000\t0001\t0\t0\t1000\t00000000\t0\t0\t0\n";
+        assert_eq!(default_gateway_v4(p2p_only), None);
+    }
+
+    /// Non-ASCII first characters or bare drive strings in `USERPROFILE` must
+    /// return `None` rather than panicking on a UTF-8 byte slice boundary.
+    #[test]
+    fn wslconfig_path_handles_non_ascii_and_valid_userprofile() {
+        assert_eq!(
+            wslconfig_path_from_userprofile(r"C:\Users\Alice"),
+            Some("/mnt/c/Users/Alice/.wslconfig".to_string())
+        );
+        assert_eq!(wslconfig_path_from_userprofile("Я:\\Users\\Alice"), None);
+        assert_eq!(wslconfig_path_from_userprofile("C:"), None);
+        assert_eq!(wslconfig_path_from_userprofile(""), None);
     }
 }

@@ -71,11 +71,11 @@ pub enum Problem {
     /// second uplink. The common case on a router that routes its own traffic
     /// somewhere else.
     Interface,
-    /// Our traffic does not leave through any netfilter interface: it goes
-    /// through a tunnel. Measured, not inferred — the kernel's own record for
-    /// our flow says so (`no_if` beside `nmark=`/`sc=`, where an ordinary flow
-    /// carries `ifw=`/`ifl=`). A per-destination route into a VPN is invisible
-    /// to the default-route comparison, which is why this is read per flow.
+    /// Our traffic leaves through a tunnel interface (`is_tun_name`) rather
+    /// than an interface the rules were attached to — determined from the
+    /// chosen bind interface or a per-destination lookup in `/proc/net/route`
+    /// (`/proc/net/ipv6_route`), so a per-destination VPN route is caught even
+    /// when the default route still points at the provider.
     Tunnel,
     /// A port the tests speak is not covered. Named per port and per side,
     /// because a reader has to add it in the right place.
@@ -162,8 +162,10 @@ pub struct Intercept {
     pub policy: Option<String>,
     /// Interfaces the rules were attached to (`ISP_INTERFACE`, space separated).
     pub rules_interfaces: Vec<String>,
-    /// The interface our own traffic leaves by — the kernel's default route for
-    /// the family, which is where a probe to a routable host goes.
+    /// The interface our own traffic leaves by — the chosen bind interface when
+    /// one is active, or the longest-prefix match for the target in the routing
+    /// table (falling back to the family's default route when no target was
+    /// given).
     pub our_interface: Option<String>,
 }
 
@@ -183,8 +185,9 @@ struct Facts {
     our_interface: Option<String>,
     /// The kernel marked our connection as excluded by the access policy.
     excluded: bool,
-    /// Ports the package queues (`TCP_PORTS`).
-    tcp_ports: Vec<u16>,
+    /// Ports the package queues (`TCP_PORTS`), kept as the raw spec to avoid
+    /// expanding large ranges like `1-65535` into a vector.
+    tcp_ports: String,
     /// The test ports no acting profile takes.
     untaken: Vec<u16>,
     /// Config lines that drop the lists which can filter a run.
@@ -242,7 +245,7 @@ fn judge(facts: &Facts) -> (Vec<Problem>, Vec<Unchecked>) {
     // reader where to add it.
     for port in TEST_PORTS {
         let missing = match (
-            facts.tcp_ports.contains(&port),
+            ports_contain(&facts.tcp_ports, port),
             !facts.untaken.contains(&port),
         ) {
             (true, true) => None,
@@ -393,13 +396,33 @@ struct Flow {
     mark: Option<u32>,
 }
 
+/// Binds a probe socket to the chosen Linux device when active, returning
+/// `true` if `SO_BINDTODEVICE` succeeded.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_probe_device(
+    socket: &tokio::net::TcpSocket,
+    chosen: Option<&crate::net::bind::BindTarget>,
+) -> bool {
+    chosen.is_some_and(|c| c.device && socket.bind_device(Some(c.name.as_bytes())).is_ok())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn bind_probe_device(
+    _socket: &tokio::net::TcpSocket,
+    _chosen: Option<&crate::net::bind::BindTarget>,
+) -> bool {
+    false
+}
+
 /// Opens a probe connection and reads its own record back.
 ///
 /// A failed or blocked connection is fine: the mark is set on the first packet,
 /// so the answer does not depend on the handshake completing. The socket's
 /// family is the target's: an IPv6 run must be judged by the IPv6 path, which
-/// the package covers separately.
+/// the package covers separately. Honors the active `--iface` bind target so
+/// the SYN takes the same egress interface as the probes themselves.
 async fn probe_flow(target: SocketAddr) -> Flow {
+    let chosen = crate::net::bind::target();
     for _ in 0..PROBE_ATTEMPTS {
         let v6 = target.is_ipv6();
         let Ok(socket) = (if v6 {
@@ -409,11 +432,19 @@ async fn probe_flow(target: SocketAddr) -> Flow {
         }) else {
             return Flow::default();
         };
-        let bind = if v6 {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        let device_bound = bind_probe_device(&socket, chosen.as_ref());
+        let bind = if device_bound {
+            None
         } else {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        };
+            chosen.as_ref().and_then(|c| c.local(&target))
+        }
+        .unwrap_or_else(|| {
+            if v6 {
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+            } else {
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+            }
+        });
         if socket.bind(bind).is_err() {
             return Flow::default();
         }
@@ -552,7 +583,7 @@ fn list_fixes(conf: &str, options: &[String]) -> (Vec<ListFix>, Vec<String>) {
     let mut per_variable: Vec<(String, Vec<String>)> = Vec::new();
     let mut unnamed = Vec::new();
     for option in options {
-        let sources = list_sources_in(conf, option);
+        let sources = list_sources_in_vars(&variables, option);
         if sources.is_empty() {
             // A hand-run argv, or a config that changed after the service
             // started: the option is named, but no recipe is invented for it.
@@ -684,9 +715,9 @@ fn takes_port(filters: &[String], port: u16) -> bool {
     for filter in filters {
         if let Some(ports) = filter.strip_prefix("--filter-tcp=") {
             tcp = true;
-            taken |= parse_ports(ports).contains(&port);
-        } else if filter.starts_with("--filter-udp=") {
-            udp_only |= !filter.starts_with("--filter-udp=0");
+            taken |= ports_contain(ports, port);
+        } else if let Some(udp_ports) = filter.strip_prefix("--filter-udp=") {
+            udp_only |= udp_ports.trim() != "0";
         } else if let Some(names) = filter.strip_prefix("--filter-l7=") {
             l7 = true;
             web_l7 |= names.split(',').any(|name| matches!(name.trim(), "tls" | "http"));
@@ -749,19 +780,18 @@ const STRATEGY_VARIABLES: [&str; 7] = [
     "NFQWS_BASE_ARGS",
 ];
 
-/// The parsing half of [`list_sources_in`], on a config in memory: every
-/// variable that carries the option, in the order the init script appends them.
+/// Every variable in `variables` that carries `option`, in the order the init
+/// script appends them.
 ///
 /// Every one of them, not the first: an option written in two variables appears
 /// in the argv twice, and dropping it from one leaves the other filtering.
-fn list_sources_in(conf: &str, option: &str) -> Vec<ListSource> {
+fn list_sources_in_vars(variables: &[(String, String)], option: &str) -> Vec<ListSource> {
     let Some((_, value)) = option.split_once('=') else {
         return Vec::new();
     };
     if value.is_empty() {
         return Vec::new();
     }
-    let variables = conf_variables(conf);
     let mut out = Vec::new();
     // A mode first: the same list can be written in a variable and referenced
     // by the mode, and the mode is the cheaper thing for a reader to change.
@@ -776,11 +806,35 @@ fn list_sources_in(conf: &str, option: &str) -> Vec<ListSource> {
     out
 }
 
+#[cfg(test)]
+fn list_sources_in(conf: &str, option: &str) -> Vec<ListSource> {
+    list_sources_in_vars(&conf_variables(conf), option)
+}
+
+/// Byte index of the first unescaped `"` in a single line of a double-quoted
+/// shell value. A trailing `\` at the end of a line is a line continuation and
+/// does not escape the first character of the following line.
+fn find_unescaped_dquote(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 /// The `KEY=value` pairs of the shell-sourced config.
 ///
 /// A value may run over several lines: `NFQWS_ARGS` holds every desync of a
-/// strategy and is never a single line, and a quoted value is closed by the
-/// quote rather than by the newline.
+/// strategy and is never a single line, and a double- or single-quoted value is
+/// closed by its matching unescaped quote rather than by the newline.
 fn conf_variables(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut lines = text.lines();
@@ -796,17 +850,41 @@ fn conf_variables(text: &str) -> Vec<(String, String)> {
         if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        let mut value = rest.trim().to_string();
-        if value.starts_with('"') && value.matches('"').count() % 2 == 1 {
-            for next in lines.by_ref() {
-                value.push('\n');
-                value.push_str(next);
-                if next.trim_end().ends_with('"') {
-                    break;
+        let rest = rest.trim();
+        let value = if let Some(after) = rest.strip_prefix('"') {
+            if let Some(end) = find_unescaped_dquote(after) {
+                after[..end].to_string()
+            } else {
+                let mut acc = after.to_string();
+                for next in lines.by_ref() {
+                    acc.push('\n');
+                    if let Some(end) = find_unescaped_dquote(next) {
+                        acc.push_str(&next[..end]);
+                        break;
+                    }
+                    acc.push_str(next);
                 }
+                acc
             }
-        }
-        out.push((key.to_string(), value.trim_matches('"').to_string()));
+        } else if let Some(after) = rest.strip_prefix('\'') {
+            if let Some(end) = after.find('\'') {
+                after[..end].to_string()
+            } else {
+                let mut acc = after.to_string();
+                for next in lines.by_ref() {
+                    acc.push('\n');
+                    if let Some(end) = next.find('\'') {
+                        acc.push_str(&next[..end]);
+                        break;
+                    }
+                    acc.push_str(next);
+                }
+                acc
+            }
+        } else {
+            rest.to_string()
+        };
+        out.push((key.to_string(), value));
     }
     out
 }
@@ -819,8 +897,8 @@ struct ConfRun {
     policy: Option<String>,
     /// Interfaces the rules were attached to (`ISP_INTERFACE`, space separated).
     interfaces: Vec<String>,
-    /// Destination ports the rules queue (`TCP_PORTS`, `80,443` or `590:600`).
-    ports: Vec<u16>,
+    /// Destination ports specification (`TCP_PORTS`, `80,443` or `590:600`).
+    ports: String,
     /// `IPV6_ENABLED`: with it off, the init script installs no ip6tables rules
     /// and IPv6 traffic goes out untouched no matter what the v4 side does.
     ipv6_enabled: bool,
@@ -846,27 +924,27 @@ fn parse_conf_run(text: &str) -> ConfRun {
             "ISP_INTERFACE" => {
                 conf.interfaces = value.split_whitespace().map(str::to_string).collect();
             }
-            "TCP_PORTS" => conf.ports = parse_ports(value),
+            "TCP_PORTS" => conf.ports = value.to_string(),
             _ => {}
         }
     }
     conf
 }
 
-/// `80,443,2053` and `590:600` both appear in the package's config.
-fn parse_ports(value: &str) -> Vec<u16> {
-    let mut ports = Vec::new();
-    for part in value.split(',') {
+/// Whether `port` is covered by a port list like `80,443,2053`, `590:600`, or
+/// `1000-65535`, without expanding ranges into a vector.
+fn ports_contain(spec: &str, port: u16) -> bool {
+    spec.split(',').any(|part| {
         let part = part.trim();
         if let Some((from, to)) = part.split_once([':', '-']) {
-            if let (Ok(from), Ok(to)) = (from.trim().parse::<u16>(), to.trim().parse::<u16>()) {
-                ports.extend(from..=to);
-            }
-        } else if let Ok(port) = part.parse::<u16>() {
-            ports.push(port);
+            matches!(
+                (from.trim().parse::<u16>(), to.trim().parse::<u16>()),
+                (Ok(from), Ok(to)) if (from..=to).contains(&port)
+            )
+        } else {
+            part.parse::<u16>() == Ok(port)
         }
-    }
-    ports
+    })
 }
 
 /// Whether the package bound its queue: one line per bound queue, and the queue
@@ -909,45 +987,28 @@ fn route_interface_for(target: IpAddr) -> Option<String> {
     }
 }
 
-/// Longest-prefix match in `/proc/net/route`.
-///
-/// `Iface Destination Gateway Flags RefCnt Use Metric Mask …`, with the
-/// addresses as 32-bit little-endian hex — `004DA8C0` is 192.168.77.0. Ties on
-/// prefix length go to the lower metric, as the kernel does.
+/// Longest-prefix match in `/proc/net/route`, sharing the row parser with
+/// [`super::os`]. Ties on prefix length go to the lower metric, as the kernel
+/// does.
 fn route_lookup_v4(table: &str, target: Ipv4Addr) -> Option<String> {
     let ip = u32::from_be_bytes(target.octets());
-    let mut best: Option<(u32, u64, String)> = None;
-    for line in table.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let (Some(iface), Some(destination), Some(metric), Some(mask)) =
-            (fields.first(), fields.get(1), fields.get(6), fields.get(7))
-        else {
-            continue;
-        };
-        let (Some(destination), Some(mask)) = (le_hex_u32(destination), le_hex_u32(mask)) else {
-            continue;
-        };
-        if ip & mask != destination {
+    let mut best: Option<(u32, u32, &str)> = None;
+    for route in super::os::parse_proc_routes_v4(table) {
+        if ip & route.mask != route.destination {
             continue;
         }
-        let metric = u64::from_str_radix(metric, 16).unwrap_or(u64::MAX);
-        let prefix = mask.count_ones();
-        let better = match &best {
+        let prefix = route.mask.count_ones();
+        let better = match best {
             None => true,
             Some((best_prefix, best_metric, _)) => {
-                prefix > *best_prefix || (prefix == *best_prefix && metric < *best_metric)
+                prefix > best_prefix || (prefix == best_prefix && route.metric < best_metric)
             }
         };
         if better {
-            best = Some((prefix, metric, (*iface).to_string()));
+            best = Some((prefix, route.metric, route.iface));
         }
     }
-    best.map(|(_, _, iface)| iface)
-}
-
-/// A 32-bit address written little-endian in hex, as both route files do it.
-fn le_hex_u32(text: &str) -> Option<u32> {
-    u32::from_str_radix(text, 16).ok().map(u32::swap_bytes)
+    best.map(|(_, _, iface)| iface.to_string())
 }
 
 /// Longest-prefix match in `/proc/net/ipv6_route`.
@@ -1025,21 +1086,46 @@ fn conntrack_mark(local_port: u16, target: SocketAddr) -> Option<u32> {
 /// table instead, per destination.
 fn parse_conntrack_mark(line: &str, local_port: u16, target: SocketAddr) -> Option<u32> {
     let family = if target.is_ipv6() { "ipv6" } else { "ipv4" };
-    if !line.starts_with(family) || !line.contains(" tcp ") {
+    let mut tokens = line.split_whitespace();
+    if tokens.next() != Some(family) || tokens.nth(1) != Some("tcp") {
         return None;
     }
-    let field = |name: &str, value: &str| {
-        let wanted = format!("{name}={value}");
-        line.split_whitespace().any(|f| f == wanted)
-    };
-    if !field("sport", &local_port.to_string())
-        || !field("dst", &target.ip().to_string())
-        || !field("dport", &target.port().to_string())
+    // Conntrack lines print the original tuple (`src=... dst=... sport=... dport=...`)
+    // followed by the reply tuple. Match `dst`, `sport` and `dport` strictly
+    // inside the original tuple (before the second `src=` begins) and parse
+    // `dst` as `IpAddr` so expanded IPv6 addresses (`2001:0db8:0000:...`)
+    // compare equal to canonical `Ipv6Addr` values.
+    let mut tuple_idx = 0u8;
+    let mut orig_dst: Option<IpAddr> = None;
+    let mut orig_sport: Option<u16> = None;
+    let mut orig_dport: Option<u16> = None;
+    let mut mark: Option<u32> = None;
+    for tok in tokens {
+        if tok.starts_with("src=") {
+            tuple_idx = tuple_idx.saturating_add(1);
+            continue;
+        }
+        if tuple_idx == 1 {
+            if let Some(v) = tok.strip_prefix("dst=") {
+                orig_dst = v.parse::<IpAddr>().ok();
+            } else if let Some(v) = tok.strip_prefix("sport=") {
+                orig_sport = v.parse::<u16>().ok();
+            } else if let Some(v) = tok.strip_prefix("dport=") {
+                orig_dport = v.parse::<u16>().ok();
+            }
+        }
+        if let Some(v) = tok.strip_prefix("mark=") {
+            mark = v.parse::<u32>().ok();
+        }
+    }
+    if orig_dst == Some(target.ip())
+        && orig_sport == Some(local_port)
+        && orig_dport == Some(target.port())
     {
-        return None;
+        mark
+    } else {
+        None
     }
-    line.split_whitespace()
-        .find_map(|f| f.strip_prefix("mark=").and_then(|v| v.parse::<u32>().ok()))
 }
 
 #[cfg(test)]
@@ -1056,7 +1142,10 @@ mod tests {
         assert_eq!(conf.queue, Some(300));
         assert_eq!(conf.policy.as_deref(), Some("nfqws"));
         assert_eq!(conf.interfaces, ["wan0"]);
-        assert_eq!(conf.ports, [80, 443, 1984]);
+        assert!(ports_contain(&conf.ports, 80));
+        assert!(ports_contain(&conf.ports, 443));
+        assert!(ports_contain(&conf.ports, 1984));
+        assert!(!ports_contain(&conf.ports, 8080));
     }
 
     #[test]
@@ -1070,14 +1159,23 @@ mod tests {
     }
 
     /// Both notations appear in the package's own config: `TCP_PORTS` is a plain
-    /// list, `UDP_PORTS` uses ranges.
+    /// list, `UDP_PORTS` and `--filter-tcp` use ranges up to `1-65535`.
     #[test]
-    fn port_lists_expand_ranges() {
-        assert_eq!(parse_ports("80,443"), [80, 443]);
-        assert_eq!(parse_ports("590:600"), (590..=600).collect::<Vec<u16>>());
-        assert_eq!(parse_ports("590-592,1400"), [590, 591, 592, 1400]);
-        assert_eq!(parse_ports(""), Vec::<u16>::new());
-        assert_eq!(parse_ports("abc,443"), [443], "garbage is skipped, not fatal");
+    fn port_specs_match_single_ports_and_ranges_without_expanding() {
+        assert!(ports_contain("80,443", 80));
+        assert!(ports_contain("80,443", 443));
+        assert!(!ports_contain("80,443", 81));
+        assert!(ports_contain("590:600", 590));
+        assert!(ports_contain("590:600", 595));
+        assert!(ports_contain("590:600", 600));
+        assert!(!ports_contain("590:600", 601));
+        assert!(ports_contain("590-592,1400", 591));
+        assert!(ports_contain("590-592,1400", 1400));
+        assert!(ports_contain("1-65535", 443));
+        assert!(ports_contain("1-65535", 65535));
+        assert!(!ports_contain("", 80));
+        assert!(ports_contain("abc,443", 443), "garbage is skipped, not fatal");
+        assert!(!ports_contain("600:590", 595), "inverted range matches nothing");
     }
 
     /// `IPV6_ENABLED` decides whether the package touches IPv6 at all, and the
@@ -1636,7 +1734,7 @@ mod tests {
             queue_bound: true,
             rules_interfaces: vec!["eth3".to_string()],
             our_interface: Some("eth3".to_string()),
-            tcp_ports: vec![80, 443, 853],
+            tcp_ports: "80,443,853".to_string(),
             ..Facts::default()
         }
     }
@@ -1658,7 +1756,7 @@ mod tests {
         let facts = Facts {
             v6: true,
             ipv6_enabled: false,
-            tcp_ports: vec![443],
+            tcp_ports: "443".to_string(),
             untaken: vec![80],
             ..covered()
         };
@@ -1716,7 +1814,7 @@ mod tests {
     /// reader where to add the port.
     #[test]
     fn a_port_missing_from_either_side_is_named() {
-        let not_queued = Facts { tcp_ports: vec![443], ..covered() };
+        let not_queued = Facts { tcp_ports: "443".to_string(), ..covered() };
         assert_eq!(
             judge(&not_queued).0,
             vec![Problem::Port { port: 80, missing: Missing::Queue }]
@@ -1726,7 +1824,7 @@ mod tests {
             judge(&not_taken).0,
             vec![Problem::Port { port: 443, missing: Missing::Filters }]
         );
-        let neither = Facts { tcp_ports: Vec::new(), untaken: vec![80, 443], ..covered() };
+        let neither = Facts { tcp_ports: String::new(), untaken: vec![80, 443], ..covered() };
         assert_eq!(
             judge(&neither).0,
             vec![
@@ -1734,6 +1832,66 @@ mod tests {
                 Problem::Port { port: 443, missing: Missing::Both },
             ]
         );
+    }
+
+    /// Linux `/proc/net/nf_conntrack` prints IPv6 addresses in fully expanded
+    /// form (`2001:0db8:0000:...`), and each line holds both original and reply
+    /// tuples. Matching must compare parsed `IpAddr`s and keep `dst`, `sport`
+    /// and `dport` within the original tuple so a reversed flow cannot
+    /// false-match by mixing fields across tuples.
+    #[test]
+    fn conntrack_matches_expanded_ipv6_and_rejects_cross_tuple_mix() {
+        let v6_line = "ipv6 10 tcp 6 115 SYN_SENT \
+                       src=2001:0db8:0000:0000:0000:0000:0000:0001 \
+                       dst=2001:0db8:0000:0000:0000:0000:0000:0002 \
+                       sport=56678 dport=443 packets=1 bytes=80 [UNREPLIED] \
+                       src=2001:0db8:0000:0000:0000:0000:0000:0002 \
+                       dst=2001:0db8:0000:0000:0000:0000:0000:0001 \
+                       sport=443 dport=56678 packets=0 bytes=0 mark=536870912 use=2";
+        let target: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        assert_eq!(parse_conntrack_mark(v6_line, 56678, target), Some(MARK_EXCLUDE));
+
+        // Reversed flow: original tuple has sport=56678 & dport=443, reply
+        // tuple has dst=2001:db8::2 — must NOT mix across tuples.
+        let reversed_v6 = "ipv6 10 tcp 6 115 ESTABLISHED \
+                           src=2001:0db8:0000:0000:0000:0000:0000:0002 \
+                           dst=2001:0db8:0000:0000:0000:0000:0000:0001 \
+                           sport=56678 dport=443 \
+                           src=2001:0db8:0000:0000:0000:0000:0000:0001 \
+                           dst=2001:0db8:0000:0000:0000:0000:0000:0002 \
+                           sport=443 dport=56678 mark=536870912 use=2";
+        assert_eq!(parse_conntrack_mark(reversed_v6, 56678, target), None);
+    }
+
+    /// Only `--filter-udp=0` disables UDP filtering; values that merely start
+    /// with `0` (`--filter-udp=0,443`, `--filter-udp=0-65535`, `--filter-udp=01`)
+    /// are active UDP filters and must not match TCP web ports without an
+    /// accompanying `--filter-tcp`.
+    #[test]
+    fn filter_udp_zero_requires_exact_value() {
+        assert!(takes_port(&["--filter-udp=0".to_string()], 443));
+        assert!(!takes_port(&["--filter-udp=0,443".to_string()], 443));
+        assert!(!takes_port(&["--filter-udp=0-65535".to_string()], 443));
+        assert!(!takes_port(&["--filter-udp=01".to_string()], 443));
+    }
+
+    /// `conf_variables` handles escaped quotes inside double-quoted values,
+    /// trailing comments after closing quotes, and single-quoted multiline
+    /// values without truncating early or swallowing following assignments.
+    #[test]
+    fn conf_variables_handles_escaped_quotes_comments_and_single_quotes() {
+        let conf = "A=\"one \\\"quoted\\\" value\"\n\
+                    B=\"line1\n\
+                    inner \\\"quote\\\"\n\
+                    line3\" # trailing comment\n\
+                    C='single\n\
+                    multi'\n\
+                    D=plain\n";
+        let vars = conf_variables(conf);
+        assert_eq!(vars[0], ("A".to_string(), "one \\\"quoted\\\" value".to_string()));
+        assert_eq!(vars[1], ("B".to_string(), "line1\ninner \\\"quote\\\"\nline3".to_string()));
+        assert_eq!(vars[2], ("C".to_string(), "single\nmulti".to_string()));
+        assert_eq!(vars[3], ("D".to_string(), "plain".to_string()));
     }
 
     /// The list recipe reaches the entry as it was built: the judge does not

@@ -24,10 +24,24 @@ fn asn_key_of(item: &Tcp16Target) -> String {
     if raw.is_empty() {
         return item.ip.clone();
     }
-    raw.to_uppercase()
+    let rest = raw
         .strip_prefix("AS")
-        .unwrap_or(&raw.to_uppercase())
-        .to_string()
+        .or_else(|| raw.strip_prefix("as"))
+        .or_else(|| raw.strip_prefix("As"))
+        .or_else(|| raw.strip_prefix("aS"))
+        .unwrap_or(raw);
+    rest.to_ascii_uppercase()
+}
+
+/// True when `cur` is a strictly better measured RTT than `prev`: any finite
+/// reading beats `None` or a non-finite value (`NaN`/`inf`), and between two
+/// finite readings the smaller one wins.
+fn is_better_rtt(cur: Option<f64>, prev: Option<f64>) -> bool {
+    match (cur.filter(|v| v.is_finite()), prev.filter(|v| v.is_finite())) {
+        (Some(c), Some(p)) => c < p,
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +77,19 @@ pub struct WhitelistReport {
 
 fn is_ok(status: DpiStatus) -> bool {
     status == DpiStatus::Ok
+}
+
+/// True when a probe outcome looks like an IP ban or rate-limit rather than
+/// a pass, a DPI block, or a peer's TLS-level alert rejecting an omitted or
+/// unrecognized SNI (`TlsAlert` / `TlsBlock`). Many legitimate servers answer
+/// an empty-SNI ClientHello with `unrecognized_name` or `handshake_failure`,
+/// which proves the TCP connection reached the server and must not abort the
+/// AS search as `Banned`.
+fn is_ban_signal(status: DpiStatus, detail: &Detail) -> bool {
+    !is_ok(status)
+        && !is_detected(status, detail)
+        && !matches!(detail, Detail::AtKb { .. })
+        && !matches!(status, DpiStatus::TlsAlert | DpiStatus::TlsBlock)
 }
 
 /// True when a baseline verdict proves the target is DPI-filtered and is
@@ -154,9 +181,7 @@ pub async fn run_whitelist_sni(
         };
         match candidates.get(&key) {
             Some(prev) => {
-                let prev_rtt = prev.rtt.unwrap_or(9999.0);
-                let cur_rtt = rtt.unwrap_or(9999.0);
-                if cur_rtt < prev_rtt {
+                if is_better_rtt(rtt, prev.rtt) {
                     candidates.insert(key, cand);
                 }
             }
@@ -232,7 +257,7 @@ async fn probe_as(
             check_tcp_16_20(&cand.ip, 443, "", cfg, sem, cand.rtt).await;
         if is_ok(st0) {
             found.push((NO_SNI_TAG.to_string(), 0));
-        } else if !is_detected(st0, &d0) && !matches!(d0, Detail::AtKb { .. }) {
+        } else if is_ban_signal(st0, &d0) {
             ban_detected = true;
             ban_detail = st0.display_label().to_string();
         }
@@ -267,7 +292,7 @@ async fn probe_as(
             // Whole batch connect-level → ban/rate-limit
             let connect_fails = results
                 .iter()
-                .filter(|(_, s, d)| !is_ok(*s) && !is_detected(*s, d) && !matches!(d, Detail::AtKb { .. }))
+                .filter(|(_, s, d)| is_ban_signal(*s, d))
                 .count();
             if connect_fails == results.len() && !results.is_empty() {
                 ban_detected = true;
@@ -334,11 +359,49 @@ mod tests {
             id: "x".into(),
             asn: "as24940".into(),
             provider: "p".into(),
-            ip: "1.1.1.1".into(),
+            ip: "192.0.2.1".into(),
             port: 443,
             sni: None,
         };
         assert_eq!(asn_key_of(&t), "24940");
         assert_eq!(t.display_asn(), "AS24940");
+
+        let empty = Tcp16Target { asn: "   ".into(), ..t.clone() };
+        assert_eq!(asn_key_of(&empty), "192.0.2.1");
+
+        let mixed = Tcp16Target { asn: " As13335 ".into(), ..t };
+        assert_eq!(asn_key_of(&mixed), "13335");
+    }
+
+    /// Legitimate servers commonly reject an empty-SNI ClientHello with a TLS
+    /// alert (`unrecognized_name`, `handshake_failure`). Regression: Step 0
+    /// treated any non-OK, non-detected verdict as an AS-wide `Banned` signal,
+    /// aborting the SNI search before testing a single whitelist candidate.
+    #[test]
+    fn test_empty_sni_tls_alert_is_not_as_wide_ban() {
+        assert!(!is_ban_signal(DpiStatus::TlsAlert, &Detail::SniBlockUnrecognizedName));
+        assert!(!is_ban_signal(DpiStatus::TlsAlert, &Detail::TlsAlertHandshakeFailure));
+        assert!(!is_ban_signal(DpiStatus::TlsAlert, &Detail::FakeTlsAlert));
+        assert!(!is_ban_signal(DpiStatus::TlsBlock, &Detail::ProtocolVersionAlert));
+
+        // Real connect-level failures remain ban/rate-limit signals.
+        assert!(is_ban_signal(DpiStatus::SynDropped, &Detail::TcpSynTimeout));
+        assert!(is_ban_signal(DpiStatus::Refused, &Detail::ConnRefused));
+        assert!(is_ban_signal(DpiStatus::NetUnreach, &Detail::NetUnreach));
+        assert!(is_ban_signal(DpiStatus::HostUnreach, &Detail::HostUnreach));
+        assert!(is_ban_signal(DpiStatus::TcpRst, &Detail::ConnReset));
+    }
+
+    #[test]
+    fn test_is_better_rtt_handles_none_and_non_finite() {
+        assert!(is_better_rtt(Some(0.1), None));
+        assert!(is_better_rtt(Some(0.1), Some(0.5)));
+        assert!(!is_better_rtt(Some(0.5), Some(0.1)));
+        assert!(is_better_rtt(Some(0.5), Some(f64::INFINITY)));
+        assert!(is_better_rtt(Some(0.5), Some(f64::NAN)));
+        assert!(!is_better_rtt(Some(f64::INFINITY), Some(0.5)));
+        assert!(!is_better_rtt(Some(f64::NAN), Some(0.5)));
+        assert!(!is_better_rtt(Some(f64::INFINITY), None));
+        assert!(!is_better_rtt(None, None));
     }
 }

@@ -84,6 +84,9 @@ fn is_unusable_as_external(ip: &IpAddr) -> bool {
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_unusable_as_external(&IpAddr::V4(v4));
+            }
             let segments = v6.segments();
             let unique_local = (segments[0] & 0xfe00) == 0xfc00;
             let link_local = (segments[0] & 0xffc0) == 0xfe80;
@@ -138,5 +141,26 @@ mod tests {
             let ip: IpAddr = text.parse().expect("the fixture parses");
             assert!(!is_unusable_as_external(&ip), "{text} was rejected");
         }
+    }
+
+    /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) must inherit the IPv4
+    /// usability filter so loopback, RFC1918, link-local, fake-ip and
+    /// documentation addresses cannot slip past the v6 branch.
+    #[test]
+    fn ipv4_mapped_ipv6_follows_ipv4_usability_rules() {
+        for text in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:169.254.1.1",
+            "::ffff:198.18.5.4",
+            "::ffff:192.0.2.1",
+            "::ffff:0.0.0.0",
+        ] {
+            let ip: IpAddr = text.parse().expect("the fixture parses");
+            assert!(is_unusable_as_external(&ip), "{text} was accepted");
+        }
+        let mapped_public: IpAddr = "::ffff:8.8.8.8".parse().expect("the fixture parses");
+        assert!(!is_unusable_as_external(&mapped_public));
     }
 }

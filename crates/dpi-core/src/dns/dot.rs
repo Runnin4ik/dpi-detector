@@ -45,10 +45,6 @@ pub fn split_dot_endpoint(addr: &str) -> (String, u16) {
     (s.to_string(), 853)
 }
 
-fn is_ip_literal(host: &str) -> bool {
-    host.parse::<IpAddr>().is_ok()
-}
-
 /// A single reused DoT/TLS connection to one resolver.
 pub struct DotSession {
     tls: tokio_rustls::client::TlsStream<TcpStream>,
@@ -59,27 +55,27 @@ impl DotSession {
     /// Connects with strict certificate validation (SNI = hostname,
     /// IP-SAN for literals) against the bundled WebPKI root store.
     pub async fn connect(host: &str, port: u16, timeout_dur: Duration) -> Result<Self, DnsError> {
+        let clean_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
         // Resolve to the target IP first; a resolve failure aborts the server
         // with DNS FAIL, no silent fallback to another address.
-        let connect_host = if is_ip_literal(host) {
-            host.to_string()
+        let addr: SocketAddr = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            SocketAddr::new(ip, port)
         } else {
             let addrs_vec: Vec<std::net::SocketAddr> =
-                timeout(timeout_dur, resolve_host(host, port, timeout_dur))
+                timeout(timeout_dur, resolve_host(clean_host, port, timeout_dur))
                     .await
                     .map_err(|_| DnsError::connect_fault_text(ConnectStage::Resolve, "lookup timed out"))??;
-            let addr = addrs_vec
+            addrs_vec
                 .iter()
                 .find(|a| a.is_ipv4())
                 .copied()
                 .or_else(|| addrs_vec.first().copied())
-                .ok_or_else(|| DnsError::connect_fault_text(ConnectStage::Resolve, "no address"))?;
-            addr.ip().to_string()
+                .ok_or_else(|| DnsError::connect_fault_text(ConnectStage::Resolve, "no address"))?
         };
 
-        let addr: SocketAddr = format!("{}:{}", connect_host, port)
-            .parse()
-            .map_err(|e| DnsError::Io(format!("bad DoT address: {}", e)))?;
         let tcp = timeout(timeout_dur, crate::net::bind::tcp_connect(&addr))
             .await
             .map_err(|_| {
@@ -88,15 +84,13 @@ impl DotSession {
             .map_err(|e| DnsError::connect_fault(ConnectStage::TcpConnect, &e))?;
         set_no_delay(&tcp);
         let connector = TlsConnector::from(create_tls_config(&TlsProfile::verifying()));
-        let server_name = ServerName::try_from(host.to_string())
-            .or_else(|_| {
-                host.parse::<IpAddr>()
-                    .map(rustls::pki_types::IpAddr::from)
-                    .map(ServerName::IpAddress)
-                    .map_err(|_| DnsError::Io(format!("bad DoT SNI: {}", host)))
-            })
-            .map_err(|e: DnsError| e.to_string())
-            .map_err(DnsError::Io)?;
+        let server_name = ServerName::try_from(clean_host.to_string()).or_else(|_| {
+            clean_host
+                .parse::<IpAddr>()
+                .map(rustls::pki_types::IpAddr::from)
+                .map(ServerName::IpAddress)
+                .map_err(|_| DnsError::Io(format!("bad DoT SNI: {}", host)))
+        })?;
 
         let tls = timeout(timeout_dur, connector.connect(server_name, tcp))
             .await

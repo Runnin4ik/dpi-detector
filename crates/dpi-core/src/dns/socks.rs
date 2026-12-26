@@ -37,11 +37,11 @@ pub fn parse_socks_proxy(proxy_url: &str) -> Result<SocksProxyConfig, DnsError> 
 
     let port = parsed.port().unwrap_or(1080);
     let username = if !parsed.username().is_empty() {
-        Some(urlencoding_decode(parsed.username()))
+        Some(percent_decode(parsed.username()))
     } else {
         None
     };
-    let password = parsed.password().map(urlencoding_decode);
+    let password = parsed.password().map(percent_decode);
 
     // RFC 1929 carries ULEN and PLEN in one byte each, and the association
     // writes them with `as u8`: a longer credential would wrap to a length
@@ -72,11 +72,34 @@ pub fn parse_socks_proxy(proxy_url: &str) -> Result<SocksProxyConfig, DnsError> 
     })
 }
 
-fn urlencoding_decode(s: &str) -> String {
-    url::form_urlencoded::parse(s.as_bytes())
-        .map(|(k, _)| k.into_owned())
-        .next()
-        .unwrap_or_else(|| s.to_string())
+/// Percent-decodes a URL userinfo component per RFC 3986 (unlike
+/// `application/x-www-form-urlencoded`, `+`, `=`, and `&` stay literal bytes).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Wraps a raw DNS payload in an RFC 1928 SOCKS5 UDP request header.
@@ -103,11 +126,20 @@ pub fn wrap_socks_udp(target: SocketAddr, payload: &[u8]) -> Vec<u8> {
 
 /// Unwraps an RFC 1928 SOCKS5 UDP relay response header, returning the raw payload.
 pub fn unwrap_socks_udp(data: &[u8]) -> Result<&[u8], DnsError> {
-    (data.len() >= 7).ok_or_else(|| {
-        DnsError::Socks5("datagram too short for SOCKS5 UDP header".to_string())
-    })?;
+    if data.len() < 7 {
+        return Err(DnsError::Socks5(
+            "datagram too short for SOCKS5 UDP header".to_string(),
+        ));
+    }
 
-    // Byte 0-1: RSV, Byte 2: FRAG
+    // Byte 0-1: RSV, Byte 2: FRAG (RFC 1928 §7: non-zero means fragmented)
+    if data[2] != 0x00 {
+        return Err(DnsError::Socks5(format!(
+            "fragmented SOCKS5 UDP datagram not supported: FRAG={:#x}",
+            data[2]
+        )));
+    }
+
     let atyp = data[3];
     let payload_offset = match atyp {
         0x01 => 4 + 4 + 2, // IPv4: 4 bytes IP + 2 bytes port = 10
@@ -155,7 +187,9 @@ async fn associate_socks5_udp_inner(
     set_no_delay(&tcp);
 
     // 1. Handshake
-    if proxy.username.is_some() && proxy.password.is_some() {
+    // RFC 1929 allows a username with an empty or omitted password.
+    let has_auth = proxy.username.is_some() || proxy.password.is_some();
+    if has_auth {
         // Offer NO AUTH (0x00) and USER/PASS (0x02)
         tcp.write_all(&[0x05, 0x02, 0x00, 0x02])
             .await
@@ -177,6 +211,11 @@ async fn associate_socks5_udp_inner(
     }
 
     if resp[1] == 0x02 {
+        if !has_auth {
+            return Err(DnsError::Socks5(
+                "SOCKS5 server selected unsolicited username/password auth".to_string(),
+            ));
+        }
         // User/password auth
         let u = proxy.username.as_deref().unwrap_or("");
         let p = proxy.password.as_deref().unwrap_or("");
@@ -196,6 +235,12 @@ async fn associate_socks5_udp_inner(
             .await
             .map_err(|e| DnsError::Socks5(e.to_string()))?;
 
+        if auth_resp[0] != 0x01 {
+            return Err(DnsError::Socks5(format!(
+                "invalid SOCKS5 auth sub-negotiation version: {:#x}",
+                auth_resp[0]
+            )));
+        }
         if auth_resp[1] != 0x00 {
             return Err(DnsError::Socks5("SOCKS5 authentication failed".to_string()));
         }
@@ -216,6 +261,12 @@ async fn associate_socks5_udp_inner(
         .await
         .map_err(|e| DnsError::Socks5(e.to_string()))?;
 
+    if reply_hdr[0] != 0x05 {
+        return Err(DnsError::Socks5(format!(
+            "invalid SOCKS5 version in UDP ASSOCIATE reply: {:#x}",
+            reply_hdr[0]
+        )));
+    }
     if reply_hdr[1] != 0x00 {
         return Err(DnsError::Socks5(format!(
             "SOCKS5 UDP ASSOCIATE rejected with error code {:#x}",
@@ -325,5 +376,37 @@ mod tests {
 
         let unwrapped = unwrap_socks_udp(&wrapped).unwrap();
         assert_eq!(unwrapped, payload);
+    }
+
+    #[test]
+    fn test_parse_socks_proxy_preserves_plus_equals_ampersand_in_credentials() {
+        // `form_urlencoded::parse` previously turned `+` into space and truncated
+        // at `=` and `&`, silently corrupting passwords containing those characters.
+        let p = parse_socks_proxy("socks5://u+1=2&3:p+a=s&s@127.0.0.1:1080").unwrap();
+        assert_eq!(p.username.as_deref(), Some("u+1=2&3"));
+        assert_eq!(p.password.as_deref(), Some("p+a=s&s"));
+
+        // Percent-encoded reserved characters must still decode cleanly.
+        let p_enc = parse_socks_proxy("socks5://user%3A1:p%40%2B%3D%26@127.0.0.1:1080").unwrap();
+        assert_eq!(p_enc.username.as_deref(), Some("user:1"));
+        assert_eq!(p_enc.password.as_deref(), Some("p@+=&"));
+
+        // Username with omitted password is valid per RFC 1929.
+        let p_nopass = parse_socks_proxy("socks5://onlyuser@127.0.0.1:1080").unwrap();
+        assert_eq!(p_nopass.username.as_deref(), Some("onlyuser"));
+        assert_eq!(p_nopass.password, None);
+    }
+
+    #[test]
+    fn test_unwrap_socks_udp_rejects_non_zero_frag() {
+        // RFC 1928 §7 requires dropping/rejecting fragmented UDP datagrams
+        // (FRAG != 0) instead of treating partial fragments as whole DNS messages.
+        let target: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let mut wrapped = wrap_socks_udp(target, b"dns payload");
+        wrapped[2] = 0x01;
+        assert!(matches!(unwrap_socks_udp(&wrapped), Err(DnsError::Socks5(_))));
+
+        wrapped[2] = 0x81;
+        assert!(matches!(unwrap_socks_udp(&wrapped), Err(DnsError::Socks5(_))));
     }
 }

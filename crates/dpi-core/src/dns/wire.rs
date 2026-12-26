@@ -28,7 +28,7 @@ pub fn encode_dns_name(domain: &str) -> Result<Vec<u8>, DnsError> {
         _ => domain.to_string(),
     };
 
-    let mut buf = Vec::with_capacity(ascii_domain.len() + 2);
+    let mut buf = Vec::with_capacity((ascii_domain.len() + 2).min(255));
     for label in ascii_domain.split('.') {
         let len = label.len();
         if len == 0 {
@@ -37,12 +37,12 @@ pub fn encode_dns_name(domain: &str) -> Result<Vec<u8>, DnsError> {
         if len > 63 {
             return Err(DnsError::LabelTooLong);
         }
+        // RFC 1035 §2.3.4: total wire length including the trailing 0 root label is <= 255.
+        if buf.len() + 1 + len >= 255 {
+            return Err(DnsError::NameTooLong);
+        }
         buf.push(len as u8);
         buf.extend_from_slice(label.as_bytes());
-    }
-
-    if buf.len() > 255 {
-        return Err(DnsError::NameTooLong);
     }
 
     buf.push(0);
@@ -75,6 +75,7 @@ pub fn build_dns_query(domain: &str, qtype: u16, tx_id: Option<u16>) -> Result<V
 /// Returns the offset immediately after the name field.
 pub fn skip_dns_name(data: &[u8], mut offset: usize) -> Result<usize, DnsError> {
     let len = data.len();
+    let mut wire_len: usize = 0;
     while offset < len {
         let length_byte = data[offset];
         if (length_byte & 0xC0) == 0xC0 {
@@ -83,10 +84,17 @@ pub fn skip_dns_name(data: &[u8], mut offset: usize) -> Result<usize, DnsError> 
                 return Err(DnsError::Truncated(len));
             }
             return Ok(offset + 2);
+        } else if (length_byte & 0xC0) != 0 {
+            // RFC 1035 §4.1.4: top two bits 01 and 10 (0x40..=0xBF) are reserved.
+            return Err(DnsError::LabelTooLong);
         } else if length_byte == 0 {
             return Ok(offset + 1);
         } else {
             let label_len = length_byte as usize;
+            wire_len += 1 + label_len;
+            if wire_len >= 255 {
+                return Err(DnsError::NameTooLong);
+            }
             offset += 1 + label_len;
             if offset > len {
                 return Err(DnsError::Truncated(len));
@@ -98,18 +106,37 @@ pub fn skip_dns_name(data: &[u8], mut offset: usize) -> Result<usize, DnsError> 
 
 /// Reads a DNS name, following compression pointers up to a maximum recursion depth.
 /// Returns (decompressed_name, advanced_offset_after_root_pointer).
-pub fn read_dns_name(data: &[u8], mut offset: usize) -> Result<(String, usize), DnsError> {
+pub fn read_dns_name(data: &[u8], offset: usize) -> Result<(String, usize), DnsError> {
+    read_dns_name_bounded(data, offset, data.len())
+}
+
+/// Reads a DNS name where non-pointer bytes before the first compression jump
+/// must stay within `inline_end` (e.g. a CNAME's RDATA slice), while pointers
+/// may still reference earlier labels anywhere in `data`.
+fn read_dns_name_bounded(
+    data: &[u8],
+    mut offset: usize,
+    inline_end: usize,
+) -> Result<(String, usize), DnsError> {
+    let inline_end = inline_end.min(data.len());
+    let start_offset = offset;
     let mut labels = Vec::new();
+    let mut wire_len: usize = 0;
     let mut jumped = false;
     let mut next_offset = offset;
     let mut jumps = 0;
     const MAX_JUMPS: usize = 12;
+    let mut visited = [0usize; MAX_JUMPS];
 
-    while offset < data.len() {
+    loop {
+        let limit = if jumped { data.len() } else { inline_end };
+        if offset >= limit {
+            return Err(DnsError::Truncated(limit));
+        }
         let byte = data[offset];
         if (byte & 0xC0) == 0xC0 {
-            if offset + 1 >= data.len() {
-                return Err(DnsError::Truncated(data.len()));
+            if offset + 2 > limit {
+                return Err(DnsError::Truncated(limit));
             }
             if !jumped {
                 next_offset = offset + 2;
@@ -119,29 +146,43 @@ pub fn read_dns_name(data: &[u8], mut offset: usize) -> Result<(String, usize), 
             if pointer >= data.len() {
                 return Err(DnsError::InvalidPointer(pointer));
             }
-            offset = pointer;
-            jumps += 1;
-            if jumps > MAX_JUMPS {
+            if pointer == start_offset
+                || pointer == offset
+                || visited[..jumps].contains(&pointer)
+            {
                 return Err(DnsError::PointerLoop);
             }
+            if jumps >= MAX_JUMPS {
+                return Err(DnsError::PointerLoop);
+            }
+            visited[jumps] = pointer;
+            jumps += 1;
+            offset = pointer;
+        } else if (byte & 0xC0) != 0 {
+            // RFC 1035 §4.1.4: top two bits 01 and 10 (0x40..=0xBF) are reserved.
+            return Err(DnsError::LabelTooLong);
         } else if byte == 0 {
             if !jumped {
                 next_offset = offset + 1;
             }
-            break;
+            return Ok((labels.join("."), next_offset));
         } else {
             let label_len = byte as usize;
+            // RFC 1035 §2.3.4: decoded name wire length including trailing 0 is <= 255
+            // (<= 253 printable characters).
+            wire_len += 1 + label_len;
+            if wire_len >= 255 {
+                return Err(DnsError::NameTooLong);
+            }
             offset += 1;
-            if offset + label_len > data.len() {
-                return Err(DnsError::Truncated(data.len()));
+            if offset + label_len > limit {
+                return Err(DnsError::Truncated(limit));
             }
             let label_str = String::from_utf8_lossy(&data[offset..offset + label_len]).into_owned();
             labels.push(label_str);
             offset += label_len;
         }
     }
-
-    Ok((labels.join("."), next_offset))
 }
 
 /// Parses an RFC 1035 DNS response packet.
@@ -227,7 +268,7 @@ pub fn parse_dns_response(data: &[u8], expected_tx_id: Option<u16>) -> Result<Dn
                 answers.push(DnsRecord::AAAA(ip));
             }
             QTYPE_CNAME => {
-                let (cname, _) = read_dns_name(data, offset)?;
+                let (cname, _) = read_dns_name_bounded(data, offset, offset + rdlength)?;
                 answers.push(DnsRecord::CNAME(cname));
             }
             QTYPE_TXT => {
@@ -236,13 +277,12 @@ pub fn parse_dns_response(data: &[u8], expected_tx_id: Option<u16>) -> Result<Dn
                 while txt_offset < rdlength {
                     let str_len = rdata[txt_offset] as usize;
                     txt_offset += 1;
-                    if txt_offset + str_len <= rdlength {
-                        let text = String::from_utf8_lossy(&rdata[txt_offset..txt_offset + str_len]).into_owned();
-                        txt_parts.push(text);
-                        txt_offset += str_len;
-                    } else {
-                        break;
+                    if txt_offset + str_len > rdlength {
+                        return Err(DnsError::Truncated(data.len()));
                     }
+                    let text = String::from_utf8_lossy(&rdata[txt_offset..txt_offset + str_len]).into_owned();
+                    txt_parts.push(text);
+                    txt_offset += str_len;
                 }
                 answers.push(DnsRecord::TXT(txt_parts));
             }
@@ -417,5 +457,111 @@ mod tests {
             parsed.answers[0],
             DnsRecord::TXT(vec!["v=spf1 ~all".to_string()])
         );
+    }
+
+    #[test]
+    fn test_dns_name_rejects_reserved_label_prefix() {
+        // RFC 1035 §4.1.4 reserves label prefix bits 01 (0x40..=0x7F) and 10
+        // (0x80..=0xBF); treating them as raw lengths would skip 64..191 bytes
+        // into the next section or fail with a misleading truncation.
+        for prefix in [0x40u8, 0x80u8, 0xBFu8] {
+            let mut buf = vec![prefix];
+            buf.resize(200, b'a');
+            buf.push(0);
+            assert_eq!(read_dns_name(&buf, 0), Err(DnsError::LabelTooLong));
+            assert_eq!(skip_dns_name(&buf, 0), Err(DnsError::LabelTooLong));
+        }
+    }
+
+    #[test]
+    fn test_read_dns_name_eof_without_terminator() {
+        // Previously fell out of the loop and returned Ok(("foo", 0)) when the
+        // packet ended right after a label with no 0 root terminator.
+        let unterminated = [3, b'f', b'o', b'o'];
+        assert_eq!(
+            read_dns_name(&unterminated, 0),
+            Err(DnsError::Truncated(unterminated.len()))
+        );
+    }
+
+    #[test]
+    fn test_read_dns_name_rejects_pointer_amplification_and_loops() {
+        // Self-pointer must be rejected as a loop.
+        assert_eq!(read_dns_name(&[0xC0, 0x00], 0), Err(DnsError::PointerLoop));
+
+        // Repeated pointer after a label must be caught as a loop.
+        let looped = [3, b'a', b'b', b'c', 0xC0, 0x00];
+        assert_eq!(read_dns_name(&looped, 0), Err(DnsError::PointerLoop));
+
+        // Acyclic chain of 5 distinct 63-byte labels linked via pointers would
+        // expand to 321 wire bytes (> 255) within MAX_JUMPS if uncapped.
+        let mut pkt = Vec::new();
+        let mut offsets = Vec::new();
+        for i in 0..5u8 {
+            offsets.push(pkt.len());
+            pkt.push(63);
+            pkt.extend_from_slice(&[b'a' + i; 63]);
+            if i == 0 {
+                pkt.push(0);
+            } else {
+                let prev = offsets[(i - 1) as usize] as u16;
+                pkt.extend_from_slice(&(0xC000u16 | prev).to_be_bytes());
+            }
+        }
+        assert_eq!(
+            read_dns_name(&pkt, *offsets.last().unwrap()),
+            Err(DnsError::NameTooLong)
+        );
+    }
+
+    #[test]
+    fn test_encode_dns_name_255_wire_byte_boundary() {
+        // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253 printable chars => 255 wire bytes
+        // including the trailing 0 root label (RFC 1035 maximum).
+        let exact_max = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
+        let encoded = encode_dns_name(&exact_max).unwrap();
+        assert_eq!(encoded.len(), 255);
+        assert_eq!(encoded.last(), Some(&0));
+
+        // One byte longer: 254 printable chars => 256 wire bytes (off-by-one
+        // previously allowed this because `buf.len() > 255` ran before `push(0)`).
+        let over_by_one = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(62));
+        assert_eq!(encode_dns_name(&over_by_one), Err(DnsError::NameTooLong));
+    }
+
+    #[test]
+    fn test_parse_cname_rdata_bounded_by_rdlength() {
+        // Malformed CNAME RDATA missing its 0 terminator followed immediately
+        // by another RR must fail instead of reading past rdlength into RR 2.
+        let mut response = Vec::new();
+        response.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00]);
+        // Answer 1: CNAME with rdlength = 4 ([3, 'b', 'a', 'r'] — no 0 terminator)
+        response.extend_from_slice(&[3, b'f', b'o', b'o', 0]);
+        response.extend_from_slice(&[0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04]);
+        response.extend_from_slice(&[3, b'b', b'a', b'r']);
+        // Answer 2 starts with root label 0, which previously terminated the CNAME!
+        response.extend_from_slice(&[0, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 1, 2, 3, 4]);
+
+        assert!(matches!(
+            parse_dns_response(&response, Some(0x1234)),
+            Err(DnsError::Truncated(_))
+        ));
+    }
+
+    #[test]
+    fn test_parse_txt_truncated_character_string() {
+        // TXT character-string length claims 20 bytes inside a 5-byte RDATA;
+        // previously silently broke out and returned an empty TXT record.
+        let mut response = Vec::new();
+        response.extend_from_slice(&[0x77, 0x88, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        response.extend_from_slice(&[0]); // root name
+        response.extend_from_slice(&[0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C]);
+        response.extend_from_slice(&[0x00, 0x05]); // RDLENGTH = 5
+        response.extend_from_slice(&[20, b'a', b'b', b'c', b'd']); // claims 20 bytes, only 4 follow
+
+        assert!(matches!(
+            parse_dns_response(&response, Some(0x7788)),
+            Err(DnsError::Truncated(n)) if n == response.len()
+        ));
     }
 }

@@ -265,15 +265,20 @@ impl HelloVariant {
                 hello.grease = false;
             }
             Self::AddExtension(id) => {
-                if let Some(order) = hello.extension_order.as_mut() {
+                if let Some(order) = hello.extension_order.as_mut()
+                    && !order.contains(id)
+                {
                     order.push(*id);
                 }
+                hello.suppress_extensions.retain(|ext| ext != id);
                 // A body the profile supplies verbatim is written before rustls
                 // looks for a typed value, so an id rustls has no encoder for is
                 // emitted as an empty extension rather than refused.
+                hello.raw_extensions.retain(|(ext, _)| ext != id);
                 hello.raw_extensions.push((*id, Vec::new()));
             }
             Self::ExtBody(id, body) => {
+                hello.suppress_extensions.retain(|ext| ext != id);
                 // The profile's own verbatim entry goes first, so replacing it is
                 // what changes the bytes: the code point and its place in the
                 // order stay, only the body moves.
@@ -623,5 +628,34 @@ mod tests {
         assert!(HelloVariant::parse("nonsense").is_err());
         assert!(HelloVariant::parse("+ext:banana").is_err());
         assert!(HelloVariant::parse("groups:").is_err());
+    }
+
+    /// Re-adding or supplying a body for a previously dropped extension must
+    /// clear it from `suppress_extensions`, and repeated `+ext` must replace
+    /// rather than duplicate the extension in `raw_extensions` or on the wire.
+    #[test]
+    fn re_adding_or_overriding_a_dropped_extension_clears_suppression_and_deduplicates() {
+        let readded = shaped(TlsFingerprint::Chrome107, "-ext:17513;+ext:17513");
+        assert_eq!(
+            order(&readded).iter().filter(|ext| **ext == 17513).count(),
+            1,
+            "re-added extension must appear once after clearing suppression"
+        );
+        assert!(body(&readded, 17513).is_empty());
+
+        let replaced = shaped(TlsFingerprint::Chrome107, "-ext:17513;ext-body:17513:0003026833");
+        assert_eq!(
+            order(&replaced).iter().filter(|ext| **ext == 17513).count(),
+            1,
+            "ext-body after drop must clear suppression"
+        );
+        assert_eq!(body(&replaced, 17513), vec![0x00, 0x03, 0x02, b'h', b'3']);
+
+        let deduped = shaped(TlsFingerprint::Chrome107, "+ext:17513;+ext:17513");
+        assert_eq!(
+            order(&deduped).iter().filter(|ext| **ext == 17513).count(),
+            1,
+            "repeated +ext must not emit duplicate extensions"
+        );
     }
 }

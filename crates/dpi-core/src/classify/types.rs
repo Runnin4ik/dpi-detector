@@ -545,19 +545,23 @@ mod tests {
         assert!(!DpiStatus::RedirSuspect.is_blocked());
     }
 
-    /// Rule 5: serde and `as_str()` must agree on the wire token. Four variants
-    /// had drifted — `--json` carries `as_str()`, so a `DpiStatus` serialized
-    /// anywhere else said `tcp16_range`, `no_ca`, `nx_domain` or
-    /// `tcp16_detected` where the documented token was something else. Pinned one
-    /// by one: the enum cannot be iterated, and a list that rots is worse than
-    /// none, so the ones that drifted are the ones named here.
-    ///
-    /// The QUIC column's members are pinned here for the same reason: row
-    /// verdicts (five) and skipped-row statuses (four) all reach `--json`
-    /// through this pair, and nothing else would fail if one of them were
-    /// renamed.
+    /// Rule 5: serde and `as_str()` must agree on the wire token across every
+    /// variant in `DpiStatus::ALL` (both directions), and the explicitly
+    /// renamed / QUIC tokens must keep their frozen wire spellings. Four
+    /// variants had previously drifted (`tcp16_range`, `no_ca`, `nx_domain`,
+    /// `tcp16_detected` instead of the documented tokens).
     #[test]
     fn the_wire_token_is_the_same_through_serde() {
+        for &status in DpiStatus::ALL {
+            let expected = format!("\"{}\"", status.as_str());
+            let serialized = serde_json::to_string(&status).expect("a status serializes");
+            assert_eq!(serialized, expected, "serialize mismatch for {status:?}");
+            let deserialized: DpiStatus =
+                serde_json::from_str(&serialized).expect("a status deserializes");
+            assert_eq!(deserialized, status, "round-trip mismatch for {status:?}");
+        }
+
+        // Frozen literal pins for non-derived renames and the QUIC/DNS tokens.
         for (status, token) in [
             (DpiStatus::Tcp16Range, "tcp16_20"),
             (DpiStatus::Tcp16Detected, "detected"),
@@ -586,10 +590,6 @@ mod tests {
             (DpiStatus::NoIpv6, "no_ipv6"),
         ] {
             assert_eq!(status.as_str(), token);
-            assert_eq!(
-                serde_json::to_string(&status).expect("a status serializes"),
-                format!("\"{token}\"")
-            );
         }
     }
 

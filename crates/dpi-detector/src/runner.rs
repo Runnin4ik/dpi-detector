@@ -28,9 +28,9 @@ use dpi_core::probe::burst::{
     BurstTarget, BurstTlsVersion, BURST_DEFAULT_ATTEMPTS, BURST_DEFAULT_LAUNCH_GAP_MS,
     BURST_DEFAULT_TIMEOUT_SECS,
 };
-use dpi_core::dns::cymru::{fetch_ip_cymru, IpCymruInfo};
+use dpi_core::dns::cymru::{fetch_ip_cymru, gather_node_facts, IpCymruInfo};
 use dpi_core::net::ggc::{
-    candidate_ggc_host, fetch_ggc_mapping, gather_node_facts, node_name_is_local_ru, placement,
+    candidate_ggc_host, fetch_ggc_mapping, node_name_is_local_ru, placement,
     GgcMapping, GgcNodeFacts, GgcPlacement,
 };
 use dpi_core::probe::domains::{

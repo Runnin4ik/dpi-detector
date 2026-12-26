@@ -21,16 +21,13 @@
 //! Google's own network means a PoP over transit ([`placement`]). The name
 //! decides only where no address could.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::time::timeout;
 use tracing::debug;
 
-use crate::dns::cymru::fetch_ip_cymru;
-use crate::dns::resolve_host;
 use crate::net::http_client::http_get_text;
 
 /// The endpoint that names the cache node the calling address is steered to.
@@ -194,55 +191,6 @@ impl GgcNodeFacts {
     }
 }
 
-/// Resolves `host` and looks its address up in Team Cymru, all inside
-/// `timeout_dur` — the caller's whole budget for the one node.
-///
-/// The address looked up is the IPv4 one when the name has both: the measured
-/// pairs are A records, and a node's AAAA is as likely to be Google's own
-/// network while its A sits inside the operator's prefix — the very distinction
-/// [`placement`] reads. Nothing here fails: a name that does not resolve, an
-/// address Cymru does not know and a deadline that runs out before the answers
-/// do all come back as the same facts with the unfilled fields absent, which the
-/// `GGC:` line reads as a node it cannot place rather than as an error.
-pub async fn gather_node_facts(
-    host: &str,
-    doh_servers: &[String],
-    timeout_dur: Duration,
-) -> GgcNodeFacts {
-    let mut facts = GgcNodeFacts {
-        host: host.to_string(),
-        address: None,
-        asn: None,
-        org: None,
-    };
-    let gathered = timeout(timeout_dur, async {
-        let addrs = resolve_host(host, 443, timeout_dur).await.ok()?;
-        let address = addrs
-            .iter()
-            .map(SocketAddr::ip)
-            .find(IpAddr::is_ipv4)
-            .or_else(|| addrs.first().map(SocketAddr::ip))?;
-        Some((address, fetch_ip_cymru(&address, doh_servers, timeout_dur).await))
-    })
-    .await;
-    // Nothing answered inside the budget: the facts stay empty and the host is
-    // named in the log, because the line has no room for a second diagnostic.
-    let Ok(Some((address, cymru))) = gathered else {
-        debug!("GGC node {host}: no address inside the budget");
-        return facts;
-    };
-    facts.address = Some(address);
-    let Some(info) = cymru else {
-        debug!("GGC node {host}: address {address} without a Cymru answer");
-        return facts;
-    };
-    if !info.asn.is_empty() {
-        facts.asn = Some(info.asn);
-    }
-    facts.org = info.org.filter(|org| !org.is_empty());
-    facts
-}
-
 /// Parses the mapping endpoint's line: `<ip> => <cluster_id> (<prefix>)`.
 ///
 /// The first non-blank line is the answer, the rest of a captured body is
@@ -275,13 +223,19 @@ pub fn parse_report_mapping(body: &str) -> Option<GgcMapping> {
 /// Whether the cluster id names a Russian network — an operator's own cache, or
 /// a node named after a Russian airport.
 ///
-/// The two tables are matched differently on purpose: an operator name is
-/// distinctive enough to be looked for anywhere in the id, while a three-letter
-/// airport code has to lead a token to mean the city it names at all.
+/// Long operator names are distinctive enough to match anywhere in the id, while
+/// three-letter identifiers — `"mts"` and the airport codes — must lead a
+/// `-`/`_`/`.`-separated token so unrelated words or ISP names (e.g. `cmts`)
+/// do not false-match.
 fn is_russian_cluster(cluster_id: &str) -> bool {
     let id = cluster_id.to_ascii_lowercase();
-    RU_OPERATORS.iter().any(|operator| id.contains(operator))
-        || RU_AIRPORTS.iter().any(|code| leads_a_token(&id, code))
+    RU_OPERATORS.iter().any(|operator| {
+        if operator.len() <= 3 {
+            leads_a_token(&id, operator)
+        } else {
+            id.contains(operator)
+        }
+    }) || RU_AIRPORTS.iter().any(|code| leads_a_token(&id, code))
 }
 
 /// Whether `name` leads one of `id`'s `-`/`_`/`.`-separated tokens, the id's own
@@ -389,6 +343,22 @@ mod tests {
             assert!(
                 !is_russian_cluster(cluster_id),
                 "{cluster_id} spells a Russian code without being the node it names"
+            );
+        }
+    }
+
+    /// `"mts"` is three letters like the airport codes and must match on a
+    /// token boundary so foreign names containing `"mts"` as a substring
+    /// (`cmts-fra1`, `mtsa1`, `amts09s15`) are not misread as MTS Russia.
+    #[test]
+    fn test_mts_requires_token_boundary() {
+        for local in ["mts-msk1", "ru-mts-spb1", "mts2-kzn", "ggc_mts.msk"] {
+            assert!(is_russian_cluster(local), "{local} is an MTS cluster");
+        }
+        for foreign in ["cmts-fra1", "amts09s15", "mtsa-lon1", "mymts4"] {
+            assert!(
+                !is_russian_cluster(foreign),
+                "{foreign} contains mts only as a substring"
             );
         }
     }
@@ -501,22 +471,5 @@ mod tests {
         assert_eq!(token(GgcPlacement::Local), "\"local\"");
         assert_eq!(token(GgcPlacement::Global), "\"global\"");
         assert_eq!(token(GgcPlacement::Other), "\"other\"");
-    }
-
-    /// The gatherer's contract: it has no failure mode. A name that cannot
-    /// resolve comes back as facts with nothing filled in — the `GGC:` line then
-    /// has no placement to print and says so, instead of the run ending on a
-    /// lookup that did not answer.
-    #[tokio::test]
-    async fn test_gather_leaves_facts_empty_rather_than_failing() {
-        let facts = gather_node_facts(
-            "no-such-node.invalid",
-            &["https://cloudflare-dns.com/dns-query".to_string()],
-            Duration::from_millis(300),
-        )
-        .await;
-        assert_eq!(facts.host, "no-such-node.invalid");
-        assert!(!facts.answered());
-        assert_eq!((facts.address, facts.asn, facts.org), (None, None, None));
     }
 }

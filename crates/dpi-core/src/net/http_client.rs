@@ -36,6 +36,12 @@ pub enum HttpGetError {
     /// A redirect's `Location` did not resolve against the URL it came from.
     #[error("Bad redirect: {0}")]
     BadRedirect(#[source] url::ParseError),
+    /// The URL or a redirect used a scheme other than `http` or `https`.
+    #[error("Unsupported URL scheme: {0}")]
+    UnsupportedScheme(String),
+    /// A redirect tried to downgrade an `https` request to plain `http`.
+    #[error("Refused HTTPS to HTTP redirect downgrade")]
+    SchemeDowngrade,
     /// The chain ended on a status other than 200.
     #[error("HTTP status {0}")]
     Status(u16),
@@ -93,15 +99,39 @@ pub async fn http_get_text(url_str: &str, timeout_dur: Duration) -> Result<Strin
     }
 }
 
+/// Rejects non-`http`/`https` redirect targets and `https` → `http` downgrades.
+fn validate_redirect(from: &Url, to: &Url) -> Result<(), HttpGetError> {
+    if !matches!(to.scheme(), "http" | "https") {
+        return Err(HttpGetError::UnsupportedScheme(to.scheme().to_string()));
+    }
+    if from.scheme() == "https" && to.scheme() == "http" {
+        return Err(HttpGetError::SchemeDowngrade);
+    }
+    Ok(())
+}
+
+/// Strips RFC 3986 brackets from an IPv6 host literal (`[::1]` → `::1`),
+/// leaving DNS names and IPv4 literals untouched.
+fn strip_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// Follows up to four redirect hops, then returns the body of a 200 response.
 async fn http_get_chain(url_str: &str, timeout_dur: Duration) -> Result<String, HttpGetError> {
     let mut url = Url::parse(url_str)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(HttpGetError::UnsupportedScheme(url.scheme().to_string()));
+    }
     for _ in 0..4 {
         let (status, location, body) = http_get_once(&url, timeout_dur).await?;
         if (300..400).contains(&status)
             && let Some(loc) = location
         {
-            url = url.join(&loc).map_err(HttpGetError::BadRedirect)?;
+            let next = url.join(&loc).map_err(HttpGetError::BadRedirect)?;
+            validate_redirect(&url, &next)?;
+            url = next;
             continue;
         }
         if status != 200 {
@@ -113,7 +143,8 @@ async fn http_get_chain(url_str: &str, timeout_dur: Duration) -> Result<String, 
 }
 
 async fn http_get_once(url: &Url, timeout_dur: Duration) -> Result<(u16, Option<String>, Vec<u8>), HttpGetError> {
-    let host = url.host_str().ok_or(HttpGetError::MissingHost)?.to_string();
+    let host_authority = url.host_str().ok_or(HttpGetError::MissingHost)?.to_string();
+    let connect_host = strip_brackets(&host_authority).to_string();
     let is_https = url.scheme() == "https";
     let port = url.port().unwrap_or(if is_https { 443 } else { 80 });
     let path_and_query = match url.query() {
@@ -122,8 +153,8 @@ async fn http_get_once(url: &Url, timeout_dur: Duration) -> Result<(u16, Option<
     };
 
     let execute = async {
-        let addr = format!("{}:{}", host, port);
-        let tcp = crate::net::bind::connect_host(&host, port)
+        let addr = format!("{}:{}", host_authority, port);
+        let tcp = crate::net::bind::connect_host(&connect_host, port)
             .await
             .map_err(|source| HttpGetError::Connect { addr, source })?;
         set_no_delay(&tcp);
@@ -131,7 +162,7 @@ async fn http_get_once(url: &Url, timeout_dur: Duration) -> Result<(u16, Option<
         let req = Request::builder()
             .method(Method::GET)
             .uri(path_and_query)
-            .header(HOST, &host)
+            .header(HOST, &host_authority)
             .header(USER_AGENT, concat!("dpi-detector/", env!("CARGO_PKG_VERSION")))
             .header(ACCEPT, "*/*")
             .body(Empty::<Bytes>::new())
@@ -140,7 +171,7 @@ async fn http_get_once(url: &Url, timeout_dur: Duration) -> Result<(u16, Option<
         if is_https {
             let tls_config = create_tls_config(&TlsProfile::verifying());
             let connector = TlsConnector::from(tls_config);
-            let server_name = ServerName::try_from(host.clone())
+            let server_name = ServerName::try_from(connect_host.clone())
                 .map_err(HttpGetError::ServerName)?;
 
             let tls_stream = connector
@@ -171,9 +202,9 @@ where
         .await
         .map_err(HttpGetError::Handshake)?;
 
-    tokio::spawn(async move {
+    let _driver = crate::net::http::AbortOnDrop::new(tokio::spawn(async move {
         let _ = conn.await;
-    });
+    }));
 
     let resp = sender.send_request(req).await.map_err(HttpGetError::Transport)?;
     let status = resp.status().as_u16();
@@ -192,4 +223,51 @@ where
         .to_bytes()
         .to_vec();
     Ok((status, location, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Redirects may stay on `http`/`https` or upgrade `http` → `https`, but
+    /// must reject non-HTTP schemes (`file:`, `ftp:`) and `https` → `http`
+    /// downgrades.
+    #[test]
+    fn redirect_rejects_non_http_schemes_and_https_downgrade() {
+        let https = Url::parse("https://example.com/a").expect("valid");
+        let http = Url::parse("http://example.com/a").expect("valid");
+
+        assert!(validate_redirect(&https, &Url::parse("https://other.example/b").expect("valid")).is_ok());
+        assert!(validate_redirect(&http, &https).is_ok());
+        assert!(validate_redirect(&http, &Url::parse("http://other.example/b").expect("valid")).is_ok());
+
+        assert!(matches!(
+            validate_redirect(&https, &http),
+            Err(HttpGetError::SchemeDowngrade)
+        ));
+        assert!(matches!(
+            validate_redirect(&https, &Url::parse("file:///etc/passwd").expect("valid")),
+            Err(HttpGetError::UnsupportedScheme(ref s)) if s == "file"
+        ));
+        assert!(matches!(
+            validate_redirect(&http, &Url::parse("ftp://example.com/x").expect("valid")),
+            Err(HttpGetError::UnsupportedScheme(ref s)) if s == "ftp"
+        ));
+    }
+
+    /// `url::Url::host_str()` keeps RFC 3986 brackets around IPv6 literals,
+    /// which both socket lookup and `rustls::pki_types::ServerName` reject;
+    /// stripping them yields a valid `ServerName::IpAddress`.
+    #[test]
+    fn ipv6_host_brackets_are_stripped_for_connect_and_tls_server_name() {
+        let url = Url::parse("https://[2001:db8::1]:8443/ip").expect("valid IPv6 URL");
+        let raw = url.host_str().expect("host present");
+        assert_eq!(raw, "[2001:db8::1]");
+        assert!(ServerName::try_from(raw.to_string()).is_err());
+
+        let bare = strip_brackets(raw);
+        assert_eq!(bare, "2001:db8::1");
+        assert!(ServerName::try_from(bare.to_string()).is_ok());
+        assert_eq!(strip_brackets("example.com"), "example.com");
+    }
 }

@@ -1271,7 +1271,11 @@ mod tests {
     /// a Windows errno at all.
     #[test]
     fn a_refused_socket_error_is_the_ports_verdict_not_a_generic_one() {
-        for errno in [111, 10054] {
+        #[cfg(not(windows))]
+        let errnos = [libc::ECONNREFUSED, 10054];
+        #[cfg(windows)]
+        let errnos = [10061, 10054];
+        for errno in errnos {
             let error = std::io::Error::from_raw_os_error(errno);
             let (status, detail) = quic_socket_verdict(&error, None);
             assert_eq!(status, DpiStatus::Refused, "errno {errno}");

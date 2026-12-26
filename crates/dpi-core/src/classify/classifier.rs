@@ -167,12 +167,7 @@ pub fn classify_ssl_error(
         if bytes_read == 0 || stage == ConnectionStage::TlsClientHelloSent {
             return (DpiStatus::TlsRst, Detail::RstHello);
         }
-        let detail = if bytes_read > 0 {
-            Detail::TransferEof
-        } else {
-            Detail::HandshakeEof
-        };
-        return (DpiStatus::TlsEof, detail);
+        return (DpiStatus::TlsEof, Detail::TransferEof);
     }
 
     // rustls spells one wording — `peer is incompatible: …` — for twenty-one
@@ -207,12 +202,49 @@ pub fn classify_ssl_error(
 }
 
 fn dns_failure_text(msg: &str) -> bool {
+    // Specific resolver-error phrases only: bare "dns" or "resolve" would
+    // match hostnames/URLs such as `dns.google` or `resolver.example` and
+    // override explicit transport errors (connection refused, reset, timeout).
     const MARKERS: &[&str] = &[
-        "failed to lookup", "name resolution", "nodename nor servname",
-        "name or service not known", "no such host", "host not found",
-        "getaddrinfo", "dns", "resolve",
+        "failed to lookup",
+        "name resolution",
+        "nodename nor servname",
+        "name or service not known",
+        "no such host",
+        "host not found",
+        "getaddrinfo",
+        "dns error",
+        "dns fail",
+        "dns lookup",
+        "dns resolution",
+        "dns timeout",
+        "failed to resolve",
+        "could not resolve",
+        "cannot resolve",
+        "unable to resolve",
+        "resolve failed",
+        "nxdomain",
     ];
     MARKERS.iter().any(|m| msg.contains(m))
+}
+
+/// True when `needle` appears in `haystack` as an isolated numeric token
+/// (not adjacent to an ASCII alphanumeric), so `"104"` matches `"os error 104)"`
+/// or `"errno 104"` without matching `"1040"` or `"port 10443"`.
+fn contains_errno_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 /// The verdict for a timeout at `stage`.
@@ -257,26 +289,24 @@ fn timeout_at_stage(stage: ProbeStage, bytes_read: usize) -> (DpiStatus, Detail)
     }
 }
 
-// The errno values of the unreachable family, taken from the platform.
-//
-// These are the only two the classifier needs as numbers. Refused, reset,
-// aborted and timed out all arrive as their own stable `ErrorKind` on every
-// platform, but `io::ErrorKind::HostUnreachable`/`NetworkUnreachable` are
-// behind `io_error_more`, so these two rested on the message text — and a
-// wording the check does not spell falls through to `os_err`.
+// Platform socket errno values, taken from the target rather than hardcoded.
 //
 // The numbers are not portable and must not be written down by hand: Linux
-// keeps its own table for MIPS (148/128), SPARC (65/51), PA-RISC (242/229) and
-// Alpha, while the rest of the architectures share the generic one (113/101);
-// macOS has its own (65/51). `libc` knows the target's table, so the Unix side
-// asks it. Windows is the exception: a socket error there is a `WSA*` code,
-// which `libc` does not carry — it has the CRT's `errno` values (110/118),
-// a different number space — so those two stay written out. The four are one
-// `cfg_select!` block and not four attribute pairs, because the two halves are
-// the same four constants and a half-migrated pair is what a reader cannot see:
+// keeps its own table for MIPS (`ECONNREFUSED` = 146, `ECONNRESET` = 131,
+// `ECONNABORTED` = 130, `ETIMEDOUT` = 145, `EHOSTUNREACH` = 148,
+// `ENETUNREACH` = 128), SPARC, PA-RISC and Alpha, while x86_64/arm64 share
+// the generic one; macOS has its own (61/54/53/60/65/51). `libc` knows the
+// target's table, so the Unix side asks it. Windows is the exception: a socket
+// error there is a `WSA*` code, which `libc` does not carry — it has the CRT's
+// `errno` values, a different number space — so those stay written out. All of
+// them live in one `cfg_select!` block so the two halves cannot drift apart:
 // `cfg_select!` takes no doc comment, hence the plain `//` above.
 cfg_select! {
     windows => {
+        const CONN_REFUSED: i32 = 10061; // WSAECONNREFUSED
+        const CONN_RESET: i32 = 10054; // WSAECONNRESET
+        const CONN_ABORTED: i32 = 10053; // WSAECONNABORTED
+        const TIMED_OUT: i32 = 10060; // WSAETIMEDOUT
         const NET_UNREACH: i32 = 10051; // WSAENETUNREACH
         const HOST_UNREACH: i32 = 10065; // WSAEHOSTUNREACH
         const NET_DOWN: i32 = 10050; // WSAENETDOWN
@@ -284,12 +314,28 @@ cfg_select! {
         const MSG_TOO_LONG: i32 = 10040; // WSAEMSGSIZE
     }
     _ => {
+        const CONN_REFUSED: i32 = libc::ECONNREFUSED;
+        const CONN_RESET: i32 = libc::ECONNRESET;
+        const CONN_ABORTED: i32 = libc::ECONNABORTED;
+        const TIMED_OUT: i32 = libc::ETIMEDOUT;
         const NET_UNREACH: i32 = libc::ENETUNREACH;
         const HOST_UNREACH: i32 = libc::EHOSTUNREACH;
         const NET_DOWN: i32 = libc::ENETDOWN;
         const HOST_DOWN: i32 = libc::EHOSTDOWN;
         const MSG_TOO_LONG: i32 = libc::EMSGSIZE;
     }
+}
+
+// WinSock equivalents kept alongside the native constants so synthetic WinSock
+// error codes passed in cross-platform callers/tests classify identically on
+// Unix (where POSIX errnos are all < 1000 and never collide with 10053..=10061).
+const WSA_CONN_REFUSED: i32 = 10061;
+const WSA_CONN_RESET: i32 = 10054;
+const WSA_CONN_ABORTED: i32 = 10053;
+const WSA_TIMED_OUT: i32 = 10060;
+
+fn is_os_code(raw: Option<i32>, native: i32, wsa: i32) -> bool {
+    raw.is_some_and(|c| c == native || c == wsa)
 }
 
 /// `WSAENETRESET`: what a *connected* socket on Windows reports for an ICMP that
@@ -321,19 +367,21 @@ pub fn classify_connect_error_full(
         return (DpiStatus::PoolTimeout, Detail::PoolTimeout);
     }
 
-    if full.contains("connect timeout") || full.contains("connection timed out") || full.contains("timed out") || full.contains("timeout") {
-        return timeout_at_stage(stage, bytes_read);
-    }
-
-    // DNS resolution failures (socket.gaierror equivalent)
+    // DNS resolution failures (socket.gaierror equivalent). Checked before the
+    // generic timeout branch so a DNS lookup timeout reports `DnsFail` with
+    // `DnsTimeoutUnavailable` instead of a generic TCP/TLS timeout.
     if dns_failure_text(&full) {
         if full.contains("no such host") || full.contains("not found") || full.contains("noname") || full.contains("nxdomain") {
             return (DpiStatus::DnsFail, Detail::DomainNotFound);
         }
-        if full.contains("again") || full.contains("timeout") || full.contains("unavailable") {
+        if full.contains("again") || full.contains("timeout") || full.contains("timed out") || full.contains("unavailable") {
             return (DpiStatus::DnsFail, Detail::DnsTimeoutUnavailable);
         }
         return (DpiStatus::DnsFail, Detail::DnsError);
+    }
+
+    if full.contains("connect timeout") || full.contains("connection timed out") || full.contains("timed out") || full.contains("timeout") {
+        return timeout_at_stage(stage, bytes_read);
     }
 
     // TLS alerts surfacing inside connect errors (DPI). The last arm is rustls's
@@ -358,7 +406,7 @@ pub fn classify_connect_error_full(
     }
 
     let refused = kind == Some(io::ErrorKind::ConnectionRefused)
-        || matches!(raw_os_error, Some(111) | Some(10061))
+        || is_os_code(raw_os_error, CONN_REFUSED, WSA_CONN_REFUSED)
         || full.contains("refused")
         || full.contains("all connection attempts failed");
     if refused {
@@ -366,7 +414,7 @@ pub fn classify_connect_error_full(
     }
 
     let reset = kind == Some(io::ErrorKind::ConnectionReset)
-        || matches!(raw_os_error, Some(104) | Some(10054) | Some(54))
+        || is_os_code(raw_os_error, CONN_RESET, WSA_CONN_RESET)
         || full.contains("connection reset")
         || full.contains("reset by peer")
         || full.contains("broken pipe")
@@ -382,7 +430,7 @@ pub fn classify_connect_error_full(
     }
 
     let aborted = kind == Some(io::ErrorKind::ConnectionAborted)
-        || matches!(raw_os_error, Some(103) | Some(10053))
+        || is_os_code(raw_os_error, CONN_ABORTED, WSA_CONN_ABORTED)
         || full.contains("connection aborted")
         || full.contains("software caused connection abort");
     if aborted {
@@ -397,7 +445,7 @@ pub fn classify_connect_error_full(
     }
 
     let timed_out = kind == Some(io::ErrorKind::TimedOut)
-        || matches!(raw_os_error, Some(110) | Some(10060))
+        || is_os_code(raw_os_error, TIMED_OUT, WSA_TIMED_OUT)
         || full.contains("timed out");
     if timed_out {
         return timeout_at_stage(stage, bytes_read);
@@ -558,14 +606,22 @@ pub fn classify_tls_error(
 
     // First try SSL-specific classification for alert/cert/spoof texts
     let (ssl_status, ssl_detail) = classify_ssl_error(err_msg, bytes_recv, stage);
-    // `Unknown` from the SSL pass is usually an absence — the connect pass and
-    // the stack table below still have a word for what it did not place — but
-    // the version-naming `PeerIncompatible` is `Unknown` on purpose: its message
-    // names no direction, and only the leg's own offer says which way the answer
-    // went (`probe::domains::resolve_peer_version_mismatch`). Dropping it here
-    // was measured on `megafon.ru` and `rzd.ru`, whose TLS 1.3 column read
-    // `UNKNOWN` with rustls's sentence instead of `NO TLS1.3`.
-    if ssl_status != DpiStatus::Unknown || ssl_detail == Detail::PeerVersionMismatch {
+    // `Unknown` from the SSL pass is usually an absence — the connect pass
+    // below still has a word for what it did not place — except for named
+    // unclassified details (`PeerVersionMismatch`, `NotHttpResponse`,
+    // `StackFailure`), which are `Unknown` on purpose:
+    // - `PeerVersionMismatch` leaves direction resolution to the leg
+    //   (`probe::domains::resolve_peer_version_mismatch`, measured on
+    //   `megafon.ru` and `rzd.ru`).
+    // - `NotHttpResponse` and `StackFailure` already name the parser/TLS-stack
+    //   failure and must not be overwritten by the generic fallback below (nor
+    //   re-matched through `stack::from_message`).
+    if ssl_status != DpiStatus::Unknown
+        || matches!(
+            ssl_detail,
+            Detail::PeerVersionMismatch | Detail::NotHttpResponse | Detail::StackFailure(_)
+        )
+    {
         return (ssl_status, ssl_detail);
     }
 
@@ -582,8 +638,8 @@ pub fn classify_tls_error(
                 || lower.contains("closed")
                 || lower.contains("abort")
                 || lower.contains("broken pipe")
-                || lower.contains("10054")
-                || lower.contains(" 104"))
+                || contains_errno_token(&lower, "10054")
+                || contains_errno_token(&lower, "104"))
         {
             return (
                 DpiStatus::TlsRst,
@@ -591,14 +647,9 @@ pub fn classify_tls_error(
             );
         }
 
-        // The stack's own wording survives as a detail; anything else keeps its
-        // own words under the TLS label.
-        return match stack::from_message(&lower) {
-            Some(kind) if !is_unimplemented_element(&lower) => {
-                (DpiStatus::Unknown, stack::detail_for(kind))
-            }
-            _ => (DpiStatus::Unknown, Detail::Other(format!("TLS error: {}", short_detail(err_msg)))),
-        };
+        // Named stack/HTTP details already returned above; anything still
+        // unclassified keeps its own words under the TLS label.
+        return (DpiStatus::Unknown, Detail::Other(format!("TLS error: {}", short_detail(err_msg))));
     }
     (status, detail)
 }
@@ -614,12 +665,7 @@ pub fn classify_read_error(
     kind: Option<io::ErrorKind>,
     bytes_read: usize,
 ) -> (DpiStatus, Detail) {
-    let (status, detail) =
-        classify_connect_error_full(err_msg, raw_os_error, kind, bytes_read, ProbeStage::ReadingData);
-    if status == DpiStatus::Unknown {
-        return (DpiStatus::Unknown, unclassified_detail(&err_msg.to_ascii_lowercase(), err_msg));
-    }
-    (status, detail)
+    classify_connect_error_full(err_msg, raw_os_error, kind, bytes_read, ProbeStage::ReadingData)
 }
 
 #[cfg(test)]
@@ -696,7 +742,7 @@ mod tests {
 
     #[test]
     fn test_classify_connect_error() {
-        let err = io::Error::from_raw_os_error(111);
+        let err = io::Error::from_raw_os_error(CONN_REFUSED);
         let (s, _) = classify_connect_error(Some(&err), false);
         assert_eq!(s, DpiStatus::Refused);
 
@@ -953,7 +999,7 @@ mod tests {
     fn test_stage_aware_reset() {
         let (s, _) = classify_connect_error_full(
             "Connection reset by peer (os error 104)",
-            Some(104),
+            Some(CONN_RESET),
             None,
             0,
             ProbeStage::TlsHandshake,
@@ -962,7 +1008,7 @@ mod tests {
 
         let (s, _) = classify_connect_error_full(
             "Connection reset by peer (os error 104)",
-            Some(104),
+            Some(CONN_RESET),
             None,
             0,
             ProbeStage::TcpConnect,
@@ -988,7 +1034,7 @@ mod tests {
 
         let (s, _) = classify_connect_error_full(
             "connection error",
-            Some(110),
+            Some(TIMED_OUT),
             Some(io::ErrorKind::TimedOut),
             0,
             ProbeStage::SendingData,
@@ -1149,10 +1195,118 @@ mod tests {
     /// happens to carry an ICMP message is still a reset.
     #[test]
     fn a_queued_message_does_not_override_another_verdict() {
-        let err = io::Error::from_raw_os_error(104);
+        let err = io::Error::from_raw_os_error(CONN_RESET);
         let (s, d) =
             classify_connect_error_icmp(&err, Some(IcmpCode::ADMIN_PROHIBITED), 0, ProbeStage::TcpConnect);
         assert_eq!((s, d), (DpiStatus::TcpRst, Detail::ConnReset));
+    }
+
+    /// A DNS lookup timeout must report `DnsFail` / `DnsTimeoutUnavailable`,
+    /// not a generic TCP/TLS timeout: previously the generic `timeout` check
+    /// ran before `dns_failure_text`, making the `"timeout"` branch inside the
+    /// DNS block unreachable.
+    #[test]
+    fn dns_lookup_timeout_is_dns_fail_not_generic_timeout() {
+        for msg in [
+            "failed to lookup address information: timed out",
+            "dns lookup timeout",
+            "name resolution timed out",
+        ] {
+            let (s, d) = classify_connect_error_full(msg, None, None, 0, ProbeStage::TcpConnect);
+            assert_eq!((s, d), (DpiStatus::DnsFail, Detail::DnsTimeoutUnavailable), "{msg}");
+        }
+    }
+
+    /// Bare `"dns"` or `"resolve"` substrings in hostnames/URLs must not
+    /// override explicit transport errors (refused, reset, timeout).
+    #[test]
+    fn transport_errors_mentioning_dns_or_resolve_are_not_dns_fail() {
+        let (s, _) = classify_connect_error_full(
+            "https://dns.google/dns-query: connection refused",
+            None,
+            None,
+            0,
+            ProbeStage::TcpConnect,
+        );
+        assert_eq!(s, DpiStatus::Refused);
+
+        let (s, _) = classify_connect_error_full(
+            "resolver.example.com: connection reset by peer",
+            None,
+            None,
+            0,
+            ProbeStage::TcpConnect,
+        );
+        assert_eq!(s, DpiStatus::TcpRst);
+
+        let (s, _) = classify_connect_error_full(
+            "dns.google: connect timed out",
+            None,
+            None,
+            0,
+            ProbeStage::TcpConnect,
+        );
+        assert_eq!(s, DpiStatus::SynDropped);
+    }
+
+    /// `Detail::NotHttpResponse` and `Detail::StackFailure` are intentionally
+    /// `DpiStatus::Unknown` with a named detail; `classify_tls_error` must
+    /// preserve them instead of overwriting with `Detail::Other("TLS error: …")`.
+    #[test]
+    fn not_http_response_and_stack_failure_survive_classify_tls_error() {
+        let (s, d) = classify_tls_error(
+            ConnectionStage::TlsHandshakeDone,
+            100,
+            0,
+            "invalid HTTP version parsed",
+            false,
+            None,
+            None,
+        );
+        assert_eq!((s, d), (DpiStatus::Unknown, Detail::NotHttpResponse));
+
+        let (s, d) = classify_tls_error(
+            ConnectionStage::TlsClientHelloSent,
+            100,
+            0,
+            "peer misbehaved: UnsolicitedServerHelloExtension",
+            false,
+            None,
+            None,
+        );
+        assert_eq!((s, d.code().as_ref()), (DpiStatus::Unknown, "tls_peer_misbehaved"));
+    }
+
+    /// Loose `" 104"` substring matching misclassified unrelated numbers like
+    /// `"1040"` or `"10443"` as `TlsRst`; only an isolated `104` token may
+    /// trigger the reset heuristic.
+    #[test]
+    fn loose_104_substring_does_not_false_match_tls_rst() {
+        for msg in ["tls error 1040", "port 10443 failed", "code 1048"] {
+            let (s, _) = classify_tls_error(
+                ConnectionStage::TlsClientHelloSent,
+                100,
+                0,
+                msg,
+                false,
+                None,
+                None,
+            );
+            assert_eq!(s, DpiStatus::Unknown, "{msg}");
+        }
+
+        for msg in ["os error 104)", "errno 104"] {
+            let (s, d) = classify_tls_error(
+                ConnectionStage::TlsClientHelloSent,
+                100,
+                0,
+                msg,
+                false,
+                None,
+                None,
+            );
+            assert_eq!((s, d), (DpiStatus::TlsRst, Detail::TlsRstHello), "{msg}");
+        }
     }
 
     /// The routers are MIPS, where the numbers are 148 and 128 and not the 113

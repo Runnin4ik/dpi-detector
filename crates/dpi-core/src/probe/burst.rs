@@ -487,8 +487,11 @@ pub async fn burst_targets(
     let gate = Arc::new(Semaphore::new(concurrency.max(1)));
     // One config for every profile × target task instead of one per task: each
     // deep clone carries the whole DNS server list, and the clones pile up
-    // while the tasks wait on the gate.
-    let cfg = Arc::new(cfg.clone());
+    // while the tasks wait on the gate. Override `timeout` with the burst
+    // setting once here so `check_http` honors `settings.timeout` too.
+    let mut cfg = cfg.clone();
+    cfg.timeout = settings.timeout.as_secs_f64();
+    let cfg = Arc::new(cfg);
     let addresses = resolve_targets(&cfg, targets, &gate).await;
     let mut reports: Vec<BurstReport> = targets
         .iter()
@@ -515,7 +518,7 @@ pub async fn burst_targets(
             let gate = Arc::clone(&gate);
             let cfg = Arc::clone(&cfg);
             rounds.spawn(async move {
-                let _permit = gate.acquire().await;
+                let _permit = crate::probe::permit(&gate).await;
                 let report = burst_profile(&address, &domain, fingerprint, &settings, &cfg).await;
                 (index, report)
             });
@@ -550,7 +553,7 @@ async fn resolve_targets(
         let cfg = Arc::clone(cfg);
         let gate = Arc::clone(gate);
         lookups.spawn(async move {
-            let _permit = gate.acquire().await;
+            let _permit = crate::probe::permit(&gate).await;
             let address = resolve_ip(&domain, IpFamily::from_config(&cfg.ip_version))
                 .await
                 .map(|ip| SocketAddr::new(ip, BURST_PORT));
@@ -598,7 +601,17 @@ pub async fn burst_profile(
     // would report an empty result set that reads like a measurement. Fire the
     // round `clamped` would have produced instead.
     let round_attempts = if settings.attempts == 0 { BURST_MIN_ATTEMPTS } else { settings.attempts };
-    let round = Arc::new(Round { fingerprint, axis: settings.tls, cfg: Arc::clone(cfg) });
+    // Ensure direct callers of `burst_profile` also honor `settings.timeout`
+    // inside `check_http`, avoiding a clone when `burst_targets` already set it.
+    let target_timeout = settings.timeout.as_secs_f64();
+    let round_cfg = if (cfg.timeout - target_timeout).abs() > f64::EPSILON {
+        let mut c = (**cfg).clone();
+        c.timeout = target_timeout;
+        Arc::new(c)
+    } else {
+        Arc::clone(cfg)
+    };
+    let round = Arc::new(Round { fingerprint, axis: settings.tls, cfg: round_cfg });
 
     let mut launches = JoinSet::new();
     for index in 0..round_attempts {
@@ -773,10 +786,11 @@ fn answered(axis: BurstTlsVersion, negotiated: Option<ProtocolVersion>) -> (DpiS
     }
 }
 
-/// Runs the attempt: the handshake, and — when it completes — the request under
-/// `cfg.timeout` ([`check_http`]). The clock covers the whole attempt, dial
-/// excluded: what the reported duration compares across attempts is the answer
-/// the host gave, not how long the previous one took.
+/// Runs the attempt: the handshake, and — when it completes with the version
+/// the axis asked for — the request under `limit` ([`check_http`]). The clock
+/// covers the whole attempt, dial excluded: what the reported duration compares
+/// across attempts is the answer the host gave, not how long the previous one
+/// took.
 async fn handshake_attempt(
     connector: &RustlsConnector,
     domain: &str,
@@ -802,12 +816,19 @@ async fn handshake_attempt(
     match timeout(limit, connector.connect(server_name, stream)).await {
         Ok(Ok(stream)) => {
             let negotiated = stream.get_ref().1.protocol_version();
+            let (axis_status, axis_detail) = answered(axis, negotiated);
+            // A peer that answered the browser's offer with 1.2 answered, but
+            // not with what the axis is about: return immediately instead of
+            // wasting an HTTP request whose verdict would be discarded.
+            if axis_status != DpiStatus::Ok {
+                return BurstAttempt { status: axis_status, detail: axis_detail, ms: elapsed(started) };
+            }
             let stage = Arc::new(Mutex::new(ProbeStage::TlsConnected));
             // The request is the second half of the attempt. A shape can be
             // answered and then cut, redirected or blocked the moment the
             // request goes out, and that is exactly what the test is for.
-            let http = match timeout(
-                Duration::from_secs_f64(cfg.timeout),
+            let (status, detail, _) = match timeout(
+                limit,
                 check_http(stream, domain, cfg, fingerprint, &stage, false),
             )
             .await
@@ -818,14 +839,6 @@ async fn handshake_attempt(
                     Detail::at_kb(Detail::ReadTimeoutWord, 0.0),
                     0,
                 ),
-            };
-            let (axis_status, axis_detail) = answered(axis, negotiated);
-            // A peer that answered the browser's offer with 1.2 answered, but
-            // not with what the axis is about: that outranks the request's own
-            // verdict, since it explains why the run is not measuring 1.3.
-            let (status, detail, _) = match axis_status {
-                DpiStatus::Ok => http,
-                _ => (axis_status, axis_detail, 0),
             };
             BurstAttempt { status, detail, ms: elapsed(started) }
         }

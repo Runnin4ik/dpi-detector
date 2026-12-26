@@ -39,7 +39,7 @@ use hyper::http::request::Builder;
 use hyper::{Method, Request, Response, Uri, Version};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::classify::{
     classify_connect_error_full, classify_ssl_error, ConnectionStage, Detail, DpiProbeStream,
@@ -226,16 +226,36 @@ pub fn request_headers<'a>(
 /// sender and its methods, never a variant.
 pub struct HttpSender(Sender);
 
+/// Aborts a spawned connection driver when dropped, so a timed-out or abandoned
+/// request does not leave a background task holding the socket open.
+pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl AbortOnDrop {
+    pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(handle)
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The two client connections, one per protocol.
 ///
 /// Private: each arm is another crate's `SendRequest`. The h2 one also holds the
 /// flag its driver task sets when the connection ends — hyper's HTTP/1.1 sender
 /// tracks that itself, the h2 client's does not.
 enum Sender {
-    H1(hyper::client::conn::http1::SendRequest<Full<Bytes>>),
+    H1 {
+        sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        _driver: AbortOnDrop,
+    },
     H2 {
         sender: http2::client::SendRequest<Bytes>,
         ended: Arc<AtomicBool>,
+        _driver: AbortOnDrop,
     },
 }
 
@@ -260,19 +280,19 @@ impl HttpSender {
                 .map_err(|e| HttpError(ErrorKind::H2(e)))?;
             let ended = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&ended);
-            tokio::spawn(async move {
+            let _driver = AbortOnDrop::new(tokio::spawn(async move {
                 let _ = connection.await;
                 flag.store(true, Ordering::Relaxed);
-            });
-            Ok(Self(Sender::H2 { sender, ended }))
+            }));
+            Ok(Self(Sender::H2 { sender, ended, _driver }))
         } else {
             let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
                 .await
                 .map_err(|e| HttpError(ErrorKind::H1(e)))?;
-            tokio::spawn(async move {
+            let _driver = AbortOnDrop::new(tokio::spawn(async move {
                 let _ = connection.await;
-            });
-            Ok(Self(Sender::H1(sender)))
+            }));
+            Ok(Self(Sender::H1 { sender, _driver }))
         }
     }
 
@@ -284,7 +304,7 @@ impl HttpSender {
     /// True once the peer closed the connection or the driver stopped.
     pub fn is_closed(&self) -> bool {
         match &self.0 {
-            Sender::H1(sender) => sender.is_closed(),
+            Sender::H1 { sender, .. } => sender.is_closed(),
             Sender::H2 { ended, .. } => ended.load(Ordering::Relaxed),
         }
     }
@@ -298,7 +318,7 @@ impl HttpSender {
     /// here would kill the whole run.
     pub async fn send(&mut self, req: HttpRequest<'_>) -> Result<Response<HttpBody>, HttpError> {
         match &mut self.0 {
-            Sender::H1(sender) => {
+            Sender::H1 { sender, .. } => {
                 let request =
                     build_request(&req, false).unwrap_or_else(|_| build_request_lenient(&req));
                 let request = request.map(|()| Full::new(Bytes::new()));
@@ -772,14 +792,16 @@ pub(crate) fn classify_redirect(
 
     let loc_host_raw = parse_host(&resolved);
     let loc_host = loc_host_raw.to_ascii_lowercase();
-    let scheme_https = resolved.to_ascii_lowercase().starts_with("https");
+    let scheme_https = resolved.to_ascii_lowercase().starts_with("https://");
     let norm_loc = strip_www(&loc_host).to_string();
     let norm_dom = strip_www(&domain.to_ascii_lowercase()).to_string();
     let site_loc = site_of(&norm_loc);
-    let same_site = norm_loc == norm_dom
-        || norm_loc.ends_with(&format!(".{}", norm_dom))
-        || norm_dom.ends_with(&format!(".{}", norm_loc))
-        || (site_loc.is_some() && site_loc == site_of(&norm_dom));
+    let same_site = !norm_loc.is_empty()
+        && !norm_dom.is_empty()
+        && (norm_loc == norm_dom
+            || (norm_dom.contains('.') && norm_loc.ends_with(&format!(".{}", norm_dom)))
+            || (norm_loc.contains('.') && norm_dom.ends_with(&format!(".{}", norm_loc)))
+            || (site_loc.is_some() && site_loc == site_of(&norm_dom)));
     // A Location that names no host at all — `https:///` is the measured shape,
     // the kind of header a rewriting middlebox leaves behind — is not a host to
     // name: the raw value is the whole evidence, and the row prints it instead.
@@ -994,12 +1016,14 @@ pub(crate) async fn check_http(
             return (DpiStatus::Ok, Detail::None, 0usize);
         }
 
-        // Read body capped at 64 KB
+        // Read body capped at 64 KB under a single whole-body deadline so a
+        // trickle response cannot reset the timer per frame indefinitely.
         *stage.lock() = ProbeStage::ReadingData;
         let mut body = resp.into_body();
         let mut bytes_read: usize = 0;
+        let deadline = Instant::now() + Duration::from_secs_f64(cfg.timeout);
         loop {
-            match timeout(Duration::from_secs_f64(cfg.timeout), body.frame()).await {
+            match timeout_at(deadline, body.frame()).await {
                 Ok(Some(Ok(frame))) => {
                     if let Some(data) = frame.data_ref() {
                         bytes_read += data.len();
@@ -1289,5 +1313,48 @@ mod tests {
             classify_redirect("notvkvideo.ru", "https://notvkvideo.ru", 302, "https://login.vk.ru/", false).0,
             DpiStatus::RedirSuspect
         );
+    }
+
+    /// Single-label TLD hosts (`https://com/`), empty hosts (`https:///`), and
+    /// pseudo-schemes starting with `https` (`https-evil://`) must never pass
+    /// as same-site or HTTPS upgrades.
+    #[test]
+    fn redirect_rejects_single_label_empty_host_and_fake_https_scheme() {
+        for (domain, location) in [
+            ("example.com", "https://com/"),
+            ("example.com", "https://www.com/"),
+            ("example.com", "https:///"),
+            ("example.com.", "https:///"),
+            ("sub.example.com", "https://com/"),
+        ] {
+            let (status, _) =
+                classify_redirect(domain, &format!("https://{domain}"), 302, location, false);
+            assert_eq!(status, DpiStatus::RedirSuspect, "{domain} -> {location}");
+        }
+        let (_, detail) = classify_redirect(
+            "example.com",
+            "http://example.com",
+            301,
+            "https-evil://example.com/",
+            true,
+        );
+        assert!(
+            !matches!(detail, Detail::UpgradeHttps { .. }),
+            "non-https:// scheme must not read as an HTTPS upgrade: {:?}",
+            detail
+        );
+    }
+
+    /// Dropping an `AbortOnDrop` cancels its background driver task instead of
+    /// leaving it running after a timeout.
+    #[tokio::test]
+    async fn abort_on_drop_cancels_spawned_driver_task() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let guard = AbortOnDrop::new(tokio::spawn(async move {
+            let _hold = tx;
+            std::future::pending::<()>().await;
+        }));
+        drop(guard);
+        assert!(rx.await.is_err(), "dropped guard must abort the spawned task");
     }
 }

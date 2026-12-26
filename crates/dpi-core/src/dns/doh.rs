@@ -17,7 +17,7 @@ use super::resolve::resolve_host;
 use super::types::{DnsError, DnsRecord};
 use super::wire::{build_dns_query, parse_dns_response, QTYPE_A};
 use crate::classify::ConnectStage;
-use crate::config::AppConfig;
+use crate::config::DEFAULT_USER_AGENT;
 use crate::net::fingerprint::BASELINE_H2;
 use crate::net::http::{h2_builder, BodyKind, HttpBody, BODY_CAP};
 use crate::net::tcp::set_no_delay;
@@ -51,11 +51,15 @@ impl DohSender {
         body: Bytes,
     ) -> Result<hyper::Response<HttpBody>, DnsError> {
         match self {
-            DohSender::H1(s) => s
-                .send_request(head.map(|()| Full::new(body)))
-                .await
-                .map(|response| response.map(|body| HttpBody(BodyKind::H1(body))))
-                .map_err(|e| DnsError::Io(e.to_string())),
+            DohSender::H1(s) => {
+                s.ready()
+                    .await
+                    .map_err(|e| DnsError::Io(e.to_string()))?;
+                s.send_request(head.map(|()| Full::new(body)))
+                    .await
+                    .map(|response| response.map(|body| HttpBody(BodyKind::H1(body))))
+                    .map_err(|e| DnsError::Io(e.to_string()))
+            }
             DohSender::H2 { sender, .. } => {
                 let empty = body.is_empty();
                 let (response, mut stream) = sender
@@ -75,6 +79,12 @@ impl DohSender {
     }
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// Opens one verifying-TLS HTTPS (HTTP/2 with HTTP/1.1 fallback) connection to a DoH endpoint.
 /// The caller keeps that single connection for every query to the server.
 /// `pub(crate)`, like the `DohSender` it returns: its variants are vendored `hyper` types.
@@ -86,13 +96,15 @@ pub(crate) async fn doh_connect(endpoint_url: &str, timeout_dur: Duration) -> Re
         .host_str()
         .ok_or_else(|| DnsError::Io("missing DoH host".to_string()))?
         .to_string();
+    let sni_host = strip_ipv6_brackets(&host);
     let port = url.port().unwrap_or(443);
 
     // Per-stage timeouts: each connection step gets the full window, so a stall
     // surfaces as its stage token (SYN DROP / TLS DROP), not a flat timeout.
-    let addrs: Vec<std::net::SocketAddr> = timeout(timeout_dur, resolve_host(&host, port, timeout_dur))
-        .await
-        .map_err(|_| DnsError::connect_fault_text(ConnectStage::Resolve, "lookup timed out"))??;
+    let addrs: Vec<std::net::SocketAddr> =
+        timeout(timeout_dur, resolve_host(sni_host, port, timeout_dur))
+            .await
+            .map_err(|_| DnsError::connect_fault_text(ConnectStage::Resolve, "lookup timed out"))??;
     // Prefer IPv4 unless the user specifically requested IPv6; otherwise
     // take the first resolved address.
     let addr = addrs
@@ -112,7 +124,7 @@ pub(crate) async fn doh_connect(endpoint_url: &str, timeout_dur: Duration) -> Re
         &TlsProfile::verifying().alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
     );
     let connector = TlsConnector::from(tls_config);
-    let server_name = ServerName::try_from(host.clone())
+    let server_name = ServerName::try_from(sni_host.to_string())
         .map_err(|e| DnsError::Io(format!("invalid TLS server name '{}': {}", host, e)))?;
 
     let tls_stream = timeout(timeout_dur, connector.connect(server_name, tcp))
@@ -175,11 +187,7 @@ async fn send_doh(
     user_agent: &str,
 ) -> Result<Bytes, DnsError> {
     // POST first; a non-2xx status falls through to the GET form below.
-    let full_uri = if path.starts_with("http://") || path.starts_with("https://") {
-        path.to_string()
-    } else {
-        format!("https://{}{}", host, path)
-    };
+    let full_uri = format!("https://{}{}", host, path);
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri(&full_uri)
@@ -204,15 +212,25 @@ async fn send_doh(
         return Ok(body);
     }
     let post_status = resp.status().as_u16();
+    // On HTTP/1.1, dropping a response with an unread body desynchronizes
+    // framing and forces hyper to close the connection before the GET fallback
+    // can run. Drain up to BODY_CAP frame-by-frame so keep-alive stays usable;
+    // if the body exceeds the cap or errors, bail with the POST status.
+    if matches!(sender, DohSender::H1(_)) {
+        let mut body = Limited::new(resp.into_body(), BODY_CAP);
+        while let Some(frame) = body.frame().await {
+            if frame.is_err() {
+                return Err(DnsError::DohHttp(post_status));
+            }
+        }
+    } else {
+        drop(resp);
+    }
 
     // GET ?dns= fallback with the unpadded base64url query; if this one also
     // fails, the error carries the status the POST returned.
     let b64 = URL_SAFE_NO_PAD.encode(query_data);
-    let full_get_uri = if path.starts_with("http://") || path.starts_with("https://") {
-        format!("{}?dns={}", path, b64)
-    } else {
-        format!("https://{}{}?dns={}", host, path, b64)
-    };
+    let full_get_uri = format!("https://{}{}?dns={}", host, path, b64);
     let mut builder = Request::builder()
         .method(Method::GET)
         .uri(&full_get_uri)
@@ -226,6 +244,10 @@ async fn send_doh(
     let resp = sender.send_request(head, Bytes::new()).await?;
 
     if !resp.status().is_success() {
+        if matches!(sender, DohSender::H1(_)) {
+            let mut body = Limited::new(resp.into_body(), BODY_CAP);
+            while let Some(Ok(_)) = body.frame().await {}
+        }
         return Err(DnsError::DohHttp(post_status));
     }
     let body = Limited::new(resp.into_body(), BODY_CAP)
@@ -241,7 +263,6 @@ pub struct DohSession {
     sender: DohSender,
     host: String,
     path: String,
-    user_agent: String,
 }
 
 impl DohSession {
@@ -266,15 +287,14 @@ impl DohSession {
     }
 
     pub async fn connect(endpoint_url: &str, timeout_dur: Duration) -> Result<Self, DnsError> {
-        let cfg = AppConfig::default();
         let (sender, host, path) = doh_connect(endpoint_url, timeout_dur).await?;
-        Ok(Self { sender, host, path, user_agent: cfg.user_agent })
+        Ok(Self { sender, host, path })
     }
     pub async fn query(&mut self, domain: &str, timeout_dur: Duration) -> Result<(Vec<IpAddr>, f64), DnsError> {
         let tx_id = rand::random::<u16>();
         let query_data = build_dns_query(domain, QTYPE_A, Some(tx_id))?;
         let start = Instant::now();
-        let body_fut = send_doh(&mut self.sender, &self.host, &self.path, &query_data, &self.user_agent);
+        let body_fut = send_doh(&mut self.sender, &self.host, &self.path, &query_data, DEFAULT_USER_AGENT);
         let body = timeout(timeout_dur, body_fut).await.map_err(|_| DnsError::Timeout)??;
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         let parsed = parse_dns_response(&body, Some(tx_id))?;
@@ -288,9 +308,8 @@ pub async fn query_doh_raw(
     query_data: &[u8],
     timeout_dur: Duration,
 ) -> Result<Bytes, DnsError> {
-    let cfg = AppConfig::default();
     let (mut sender, host, path) = doh_connect(endpoint_url, timeout_dur).await?;
-    let execute = send_doh(&mut sender, &host, &path, query_data, &cfg.user_agent);
+    let execute = send_doh(&mut sender, &host, &path, query_data, DEFAULT_USER_AGENT);
     timeout(timeout_dur, execute)
         .await
         .map_err(|_| DnsError::Timeout)?
@@ -337,9 +356,89 @@ pub async fn query_doh_txt(
 
 #[cfg(test)]
 mod tests {
-
-    #[cfg(feature = "live-network")]
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn test_doh_ipv6_literal_constructs_ip_server_name() {
+        // `Url::host_str()` returns bracketed IPv6 literals like `[2001:db8::1]`,
+        // which `ServerName::try_from` rejects unless the brackets are stripped.
+        let url = Url::parse("https://[2001:db8::1]/dns-query").unwrap();
+        let host = url.host_str().unwrap();
+        assert_eq!(host, "[2001:db8::1]");
+        let sni = ServerName::try_from(strip_ipv6_brackets(host).to_string()).unwrap();
+        assert!(matches!(sni, ServerName::IpAddress(_)));
+    }
+
+    #[tokio::test]
+    async fn test_doh_h1_post_fallback_drains_body_for_get() {
+        // Leaving a non-2xx POST response body unread on HTTP/1.1 desynchronizes
+        // framing and causes hyper to close the connection before GET ?dns= runs.
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            // Read full POST request (headers + 10-byte body "wire-query").
+            loop {
+                let n = server_io.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed before sending POST");
+                req_buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    && req_buf.len() >= pos + 4 + 10
+                {
+                    break;
+                }
+            }
+            assert!(req_buf.starts_with(b"POST "));
+            server_io
+                .write_all(
+                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 19\r\nConnection: keep-alive\r\n\r\nmethod not allowed\n",
+                )
+                .await
+                .unwrap();
+            server_io.flush().await.unwrap();
+
+            // Read follow-up GET ?dns= on the same HTTP/1.1 connection.
+            let mut get_buf = Vec::new();
+            loop {
+                let n = server_io.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before GET fallback");
+                get_buf.extend_from_slice(&chunk[..n]);
+                if get_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let get_str = String::from_utf8_lossy(&get_buf);
+            assert!(get_str.starts_with("GET "));
+            assert!(get_str.contains("?dns="));
+
+            server_io
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 4\r\n\r\nPONG",
+                )
+                .await
+                .unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        let (h1_sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut sender = DohSender::H1(h1_sender);
+        let body = timeout(
+            Duration::from_secs(5),
+            send_doh(&mut sender, "127.0.0.1", "/dns-query", b"wire-query", DEFAULT_USER_AGENT),
+        )
+        .await
+        .expect("timed out")
+        .expect("GET fallback should succeed on drained H1 connection");
+        assert_eq!(body.as_ref(), b"PONG");
+        server.await.unwrap();
+    }
 
     /// The only test in this workspace that reaches the real internet, and
     /// `dns.google` is exactly what the networks this tool is built to diagnose

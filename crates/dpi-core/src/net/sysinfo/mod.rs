@@ -107,16 +107,48 @@ pub fn ipv6_supported() -> bool {
 /// takes neither `-e` nor `-o` anyway.
 #[cfg(target_os = "windows")]
 fn run_cmd(program: &str, args: &[&str], timeout_dur: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
-    let prog = program.to_string();
-    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     std::thread::spawn(move || {
-        let out = std::process::Command::new(prog).args(&owned).output();
-        let _ = tx.send(out);
+        let mut buf = Vec::new();
+        let res = stdout.read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(res);
     });
     match rx.recv_timeout(timeout_dur) {
-        Ok(Ok(o)) => Some(String::from_utf8_lossy_owned(o.stdout)),
-        _ => None,
+        Ok(Ok(buf)) => {
+            // Reap the exited child without blocking indefinitely if a process
+            // closed stdout before exiting.
+            let reap_deadline = std::time::Instant::now() + Duration::from_millis(200);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        if std::time::Instant::now() >= reap_deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            Some(String::from_utf8_lossy_owned(buf))
+        }
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
     }
 }
 
