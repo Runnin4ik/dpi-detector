@@ -454,12 +454,17 @@ pub fn classify_connect_error_full(
     // A connection that ended before the message it announced: the peer — or
     // something on the path — closed it mid-message. The vocabulary names that an
     // EOF at whichever layer it happened, and a close inside the handshake that
-    // read nothing is the reset it usually is.
-    if full.contains("connection closed before message complete")
+    // read nothing is the reset it usually is. rustls reports a missing
+    // `close_notify` as `UnexpectedEof` with "closed connection" (word order
+    // reversed from hyper's "connection closed").
+    if kind == Some(io::ErrorKind::UnexpectedEof)
+        || full.contains("connection closed before message complete")
         || full.contains("incomplete message")
         || full.contains("connection closed")
+        || full.contains("closed connection")
         || full.contains("early eof")
         || full.contains("premature eof")
+        || full.contains("unexpected eof")
     {
         if bytes_read == 0 && stage == ProbeStage::TlsHandshake {
             return (DpiStatus::TlsRst, Detail::RstHello);
@@ -738,6 +743,37 @@ mod tests {
             ProbeStage::TlsHandshake,
         );
         assert_eq!(s, DpiStatus::NoCa);
+    }
+
+    /// rustls reports a missing `close_notify` as `ErrorKind::UnexpectedEof`
+    /// with "peer closed connection without sending TLS close_notify: ...".
+    /// `classify_read_error` (called by test 3) bypasses `classify_ssl_error`
+    /// and previously missed both `UnexpectedEof` and the reversed word order
+    /// "closed connection", rendering `UNKNOWN` with the truncated docs URL.
+    #[test]
+    fn test_missing_close_notify_is_tls_eof_not_unknown() {
+        let msg = "connection error | peer closed connection without sending TLS close_notify: \
+https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof";
+
+        let (s, d) = classify_read_error(msg, None, Some(io::ErrorKind::UnexpectedEof), 0);
+        assert_eq!(s, DpiStatus::TlsEof);
+        assert_eq!(d, Detail::TransferEof);
+
+        // Text alone (without ErrorKind) must still match the reversed wording.
+        let (s, d) = classify_read_error(msg, None, None, 0);
+        assert_eq!(s, DpiStatus::TlsEof);
+        assert_eq!(d, Detail::TransferEof);
+
+        // ErrorKind::UnexpectedEof alone classifies even with a generic message.
+        let (s, d) = classify_connect_error_full(
+            "connection error",
+            None,
+            Some(io::ErrorKind::UnexpectedEof),
+            0,
+            ProbeStage::TlsHandshake,
+        );
+        assert_eq!(s, DpiStatus::TlsRst);
+        assert_eq!(d, Detail::RstHello);
     }
 
     #[test]
