@@ -899,6 +899,8 @@ echo ""
 
 # Only run automatically if user explicitly passed arguments (e.g. sh -s -- -t 1)
 if [ $# -gt 0 ]; then
+  # A successful exec replaces the shell without running its EXIT trap.
+  cleanup
   exec "$RUN_FILE" "$@"
 fi
 }
