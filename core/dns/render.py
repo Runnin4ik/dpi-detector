@@ -195,7 +195,7 @@ def render_dns_availability_results(
     if dot_servers:
         t.add_column("DoT мин", justify="right", no_wrap=True)
     t.add_column("UDP мин", justify="right", no_wrap=True)
-    t.add_column("Реальный UDP резолвер", no_wrap=True)
+    t.add_column("Реальный UDP резолвер", overflow="fold")
     t.add_column("Подмена", justify="right", no_wrap=True)
 
     doh_ok_cnt = sum(
@@ -220,12 +220,7 @@ def render_dns_availability_results(
         name_cell = "\n".join(name if i == 0 else f"{name} #{i + 1}" for i in range(n_rows))
         t.add_row(name_cell, *cells)
 
-    try:
-        meas = t.__rich_measure__(console, console.options)
-        wide = max(console.width, int(meas.maximum) + 2)
-        console.print(t, width=wide)
-    except Exception:
-        console.print(t)
+    console.print(t)
 
     # ── Вычисление статистики ──
     hi_brand_set: Set[str] = set()
