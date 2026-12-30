@@ -1,6 +1,7 @@
 """Построение и визуализация Rich-таблиц результатов DNS-тестирования."""
 
 from typing import Dict, List, Set, Tuple
+from rich.markup import escape
 from rich.table import Table
 
 from cli.console import console
@@ -115,11 +116,11 @@ def render_dns_availability_results(
             elif get_fake_ip_type(eip) == "fakeip":
                 lines.append(f"[magenta]{a}→FakeIP[/magenta]")
             elif _is_domestic(pname):
-                lines.append(f"{a}→{_org_label(eip)}")
+                lines.append(f"{a}→{escape(_org_label(eip))}")
             elif _known_resolver(_org_label(eip)):
-                lines.append(f"[green]{a}→{_org_label(eip)}[/green]")
+                lines.append(f"[green]{a}→{escape(_org_label(eip))}[/green]")
             else:
-                lines.append(f"[red]{a}→{_org_label(eip)}[/red]")
+                lines.append(f"[red]{a}→{escape(_org_label(eip))}[/red]")
         return "\n".join(lines)
 
     def _collect_truth() -> Dict[str, Set[str]]:
