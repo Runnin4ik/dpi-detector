@@ -166,12 +166,16 @@ jobs:
           if ! DPI_RELEASE_BASE=http://127.0.0.1:8931/releases \
                DPI_VERSION=latest \
                DPI_INSTALL_DIR="$PWD/target/install-prefix" \
-                 sh install.sh > "$PWD/target/install.log" 2>&1; then
+                 sh install.sh --version > "$PWD/target/install.log" 2>&1; then
             echo "install.sh failed for DPI_VERSION=latest:"
             cat "$PWD/target/install.log"
             exit 1
           fi
           cat "$PWD/target/install.log"
+          if compgen -G 'target/install-prefix/.dpi-detector.sums.*' > /dev/null; then
+            echo "installer left a checksum manifest after exec"
+            exit 1
+          fi
           # An installer that cannot fetch a manifest degrades to a warning and
           # installs anyway, so "it installed" is not proof the checksum path ran.
           # This is: the line is printed only when the file matched the manifest.
