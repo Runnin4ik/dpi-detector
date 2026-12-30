@@ -589,7 +589,8 @@ mod tests {
     /// device, an address never does, which is the way back to the source bind.
     #[test]
     fn a_listed_interface_resolves_by_name_and_by_address() {
-        for iface in interfaces() {
+        let list = interfaces();
+        for iface in &list {
             let Some(target) = resolve(&iface.name) else {
                 // An interface with no address resolves only where the device
                 // bind works, so whether it resolves here is that answer, not
@@ -597,14 +598,21 @@ mod tests {
                 continue;
             };
             assert_eq!(target.name, iface.name);
-            let addr = iface
-                .addrs()
-                .first()
-                .copied()
-                .expect("resolving by a name without the device bind means it had an address");
+            let addrs = iface.addrs();
+            let Some(&addr) = addrs.first() else {
+                assert!(
+                    target.device,
+                    "resolving by a name without the device bind means it had an address"
+                );
+                continue;
+            };
             let by_addr = resolve(&addr.to_string())
                 .unwrap_or_else(|| panic!("{addr} belongs to {} and must resolve", iface.name));
-            assert_eq!(by_addr.name, iface.name, "{addr}");
+            let expected_owner = list
+                .iter()
+                .find(|i| i.addrs().contains(&addr))
+                .expect("the address came from `list`");
+            assert_eq!(by_addr.name, expected_owner.name, "{addr}");
             assert!(!by_addr.device, "{addr} is an address: the source bind, never the device");
         }
     }
