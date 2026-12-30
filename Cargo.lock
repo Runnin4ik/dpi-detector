@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "dpi-core"
-version = "5.0.0-alpha.21"
+version = "5.0.0-alpha.22"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "dpi-detector"
-version = "5.0.0-alpha.21"
+version = "5.0.0-alpha.22"
 dependencies = [
  "clap",
  "comfy-table",

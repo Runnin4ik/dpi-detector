@@ -17,7 +17,7 @@ rustls = { path = "vendor/rustls" }
 hyper = { path = "vendor/hyper" }
 
 [workspace.package]
-version = "5.0.0-alpha.21"
+version = "5.0.0-alpha.22"
 # 2024, from the migration commit: `cargo fix --edition` plus the clippy pass the
 # edition unblocked. The fix pass rewrote two shapes — `unsafe extern "system"` in
 # the Windows console backend, and `use<>` on `probe::telegram::tls_get`'s two
