@@ -292,7 +292,7 @@ jobs:
             smoke: true
 
           # 8. macOS Apple Silicon (M1-M4)
-          - os: macos-26
+          - os: macos-15
             target: aarch64-apple-darwin
             name: dpi-detector-macos-arm64
             smoke: true
