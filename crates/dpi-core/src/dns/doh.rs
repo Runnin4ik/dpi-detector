@@ -300,6 +300,29 @@ impl DohSession {
         let parsed = parse_dns_response(&body, Some(tx_id))?;
         Ok((parsed.collect_ips(), latency_ms))
     }
+
+    /// Queries TXT records over this existing DoH connection (e.g. for Team
+    /// Cymru's two-step `origin` -> `AS` lookup without opening a second TLS
+    /// session).
+    pub async fn query_txt(&mut self, domain: &str, timeout_dur: Duration) -> Result<Vec<String>, DnsError> {
+        use super::wire::QTYPE_TXT;
+        let tx_id = rand::random::<u16>();
+        let query_data = build_dns_query(domain, QTYPE_TXT, Some(tx_id))?;
+        let body_fut = send_doh(&mut self.sender, &self.host, &self.path, &query_data, DEFAULT_USER_AGENT);
+        let body = timeout(timeout_dur, body_fut).await.map_err(|_| DnsError::Timeout)??;
+        parse_txt_response(&body, tx_id)
+    }
+}
+
+fn parse_txt_response(body: &[u8], tx_id: u16) -> Result<Vec<String>, DnsError> {
+    let parsed = parse_dns_response(body, Some(tx_id))?;
+    let mut txts = Vec::new();
+    for ans in parsed.answers {
+        if let DnsRecord::TXT(parts) = ans {
+            txts.extend(parts);
+        }
+    }
+    Ok(txts)
 }
 
 /// Executes a raw DoH (RFC 8484) wire query (POST with GET fallback).
@@ -342,16 +365,7 @@ pub async fn query_doh_txt(
     let query_data = build_dns_query(domain, QTYPE_TXT, Some(tx_id))?;
 
     let body = query_doh_raw(endpoint_url, &query_data, timeout_dur).await?;
-    let parsed = parse_dns_response(&body, Some(tx_id))?;
-
-    let mut txts = Vec::new();
-    for ans in parsed.answers {
-        if let DnsRecord::TXT(parts) = ans {
-            txts.extend(parts);
-        }
-    }
-
-    Ok(txts)
+    parse_txt_response(&body, tx_id)
 }
 
 #[cfg(test)]

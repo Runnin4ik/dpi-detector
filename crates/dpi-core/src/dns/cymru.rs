@@ -8,8 +8,22 @@ use std::time::Duration;
 use tokio::time::timeout;
 use tracing::debug;
 
-use crate::dns::{query_doh_txt, resolve_host};
+use crate::dns::doh::DohSession;
+use crate::dns::resolve_host;
 use crate::net::ggc::GgcNodeFacts;
+
+/// Maximum share of the chain budget a single DoH server may spend when
+/// backups exist, so one `TLS DROP` server (e.g. Cloudflare where blocked)
+/// cannot exhaust the whole deadline before the remaining servers are tried.
+const PER_SERVER_MAX: Duration = Duration::from_millis(1500);
+
+fn cymru_server_window(remaining: Duration, server_count: usize) -> Duration {
+    if server_count <= 1 {
+        remaining
+    } else {
+        remaining.min(PER_SERVER_MAX)
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct IpCymruInfo {
@@ -26,14 +40,17 @@ pub async fn fetch_ip_cymru(
     doh_servers: &[String],
     timeout_dur: Duration,
 ) -> Option<IpCymruInfo> {
-    // The timeout bounds the whole server chain, not each attempt: one DoH
-    // attempt spends it per stage (resolve, TCP, TLS, handshake, body), so a
-    // chain of dead servers could run for many multiples of what the caller
-    // allowed and overrun its deadline (test 0 caps the panel fetch at 10 s).
-    timeout(timeout_dur, fetch_ip_cymru_chain(ip, doh_servers, timeout_dur))
-        .await
-        .ok()
-        .flatten()
+    // The timeout bounds the whole server chain, and each server additionally
+    // gets a bounded slice (`cymru_server_window`) so one stalled DoH endpoint
+    // cannot consume the entire deadline (test 0 caps the panel fetch at 10 s,
+    // test 1 uses 5 s per unique egress IP).
+    match timeout(timeout_dur, fetch_ip_cymru_chain(ip, doh_servers, timeout_dur)).await {
+        Ok(res) => res,
+        Err(_) => {
+            debug!("Cymru lookup for {ip}: whole chain timed out after {timeout_dur:?}");
+            None
+        }
+    }
 }
 
 async fn fetch_ip_cymru_chain(
@@ -41,19 +58,35 @@ async fn fetch_ip_cymru_chain(
     doh_servers: &[String],
     timeout_dur: Duration,
 ) -> Option<IpCymruInfo> {
-    // Walk the configured Cymru DoH servers until one answers; Cloudflare is the fallback.
+    // Walk the configured Cymru DoH servers until one returns an org name;
+    // Cloudflare is the fallback when no servers are configured.
     let fallbacks = ["https://cloudflare-dns.com/dns-query".to_string()];
     let servers: Vec<&str> = if doh_servers.is_empty() {
         fallbacks.iter().map(|s| s.as_str()).collect()
     } else {
         doh_servers.iter().map(|s| s.as_str()).collect()
     };
-    for doh in servers {
-        if let Some(info) = fetch_ip_cymru_one(ip, doh, timeout_dur).await {
-            return Some(info);
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let mut partial: Option<IpCymruInfo> = None;
+    for doh in &servers {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            debug!("Cymru lookup for {ip}: chain budget exhausted before {doh}");
+            break;
+        }
+        let window = cymru_server_window(remaining, servers.len());
+        if let Some(info) = fetch_ip_cymru_one(ip, doh, window).await {
+            if info.org.as_deref().is_some_and(|o| !o.is_empty()) {
+                return Some(info);
+            }
+            // Keep ASN/subnet/country if every remaining server also fails,
+            // but keep trying backups for a complete org name.
+            if partial.is_none() {
+                partial = Some(info);
+            }
         }
     }
-    None
+    partial
 }
 fn split_txt_fields(txt: &str) -> Vec<&str> {
     txt.trim_matches('"').split('|').map(|s| s.trim()).collect()
@@ -125,20 +158,65 @@ async fn fetch_ip_cymru_one(
         }
     };
 
-    let txt_records = query_doh_txt(doh, &origin_query, timeout_dur).await.ok()?;
-    let first_txt = txt_records.first()?;
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let mut session = match DohSession::connect(doh, timeout_dur).await {
+        Ok(s) => s,
+        Err(e) => {
+            debug!("Cymru {ip} via {doh}: connect failed ({e})");
+            return None;
+        }
+    };
+
+    let origin_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if origin_remaining.is_zero() {
+        debug!("Cymru {ip} via {doh}: budget exhausted after connect");
+        return None;
+    }
+    let txt_records = match session.query_txt(&origin_query, origin_remaining).await {
+        Ok(r) => r,
+        Err(e) => {
+            debug!("Cymru {ip} via {doh}: origin query {origin_query} failed ({e})");
+            return None;
+        }
+    };
+    let Some(first_txt) = txt_records.first() else {
+        debug!("Cymru {ip} via {doh}: empty origin TXT for {origin_query}");
+        return None;
+    };
     let (asn, subnet, country) = parse_cymru_origin(first_txt);
     if asn.is_empty() {
+        debug!("Cymru {ip} via {doh}: empty ASN in origin TXT {first_txt:?}");
         return None;
     }
 
     let as_query = format!("AS{}.asn.cymru.com", asn);
-    let org = if let Ok(as_txts) = query_doh_txt(doh, &as_query, timeout_dur).await
-        && let Some(as_first) = as_txts.first()
-    {
-        Some(parse_cymru_as_name(as_first))
-    } else {
+    let as_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let org = if as_remaining.is_zero() {
+        debug!("Cymru {ip} via {doh}: budget exhausted before {as_query}");
         None
+    } else if session.is_closed() {
+        debug!("Cymru {ip} via {doh}: connection closed before {as_query}");
+        None
+    } else {
+        match session.query_txt(&as_query, as_remaining).await {
+            Ok(as_txts) => match as_txts.first() {
+                Some(as_first) => {
+                    let parsed = parse_cymru_as_name(as_first);
+                    if parsed.is_empty() {
+                        debug!("Cymru {ip} via {doh}: empty org in {as_query} TXT {as_first:?}");
+                    }
+                    Some(parsed)
+                }
+                None => {
+                    debug!("Cymru {ip} via {doh}: empty TXT for {as_query}");
+                    None
+                }
+            },
+            Err(e) => {
+                debug!("Cymru {ip} via {doh}: {as_query} failed ({e})");
+                None
+            }
+        }
     };
 
     Some(IpCymruInfo {
@@ -239,5 +317,19 @@ mod tests {
         assert_eq!(facts.host, "no-such-node.invalid");
         assert!(!facts.answered());
         assert_eq!((facts.address, facts.asn, facts.org), (None, None, None));
+    }
+
+    /// With multiple Cymru DoH backups configured, a single stalled server
+    /// must not consume the whole chain budget; a single-server list keeps the
+    /// full remaining duration.
+    #[test]
+    fn test_cymru_server_window_caps_multi_server_chain() {
+        let five = Duration::from_secs(5);
+        assert_eq!(cymru_server_window(five, 1), five);
+        assert_eq!(cymru_server_window(five, 5), PER_SERVER_MAX);
+        assert_eq!(
+            cymru_server_window(Duration::from_millis(400), 5),
+            Duration::from_millis(400)
+        );
     }
 }
